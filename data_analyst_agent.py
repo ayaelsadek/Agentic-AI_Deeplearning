@@ -33,7 +33,7 @@ load_dotenv()
 
 # the agent, answer_checks.py and helpers.py change together: an old copy of one of them silently turns
 # checks off (demo run 2 on 2026-11-16: the bar chart and wording checks never fired). Say so loudly.
-CHECKS_VERSION = "2026-12-13.2"
+CHECKS_VERSION = "2026-12-13.3"
 SHORT_WAIT = 10        # a Groq per-minute limit with a longer wait: skip the model, the next one answers now
 MAX_SHORT_WAIT = 120   # every model busy for at most this long: wait for the first one instead of stopping
 MAX_WAIT_ROUNDS = 2
@@ -703,6 +703,14 @@ def auto_types(d: pd.DataFrame, share: float = 0.9, dayfirst: bool = False) -> t
 
 
 
+def _code_list(s: pd.Series) -> dict:
+    """helpers.code_list, never failing the data check"""
+    try:
+        return sys.modules["helpers"].code_list(s)
+    except Exception:
+        return {}
+
+
 def data_check(d: pd.DataFrame, target: str = None) -> dict:
     """the fixed data check, computed by code (no model): what every analysis must know first.
     {"rows", "columns", "profile", "missing", "duplicates", "small_group_below", "list_columns",
@@ -711,6 +719,7 @@ def data_check(d: pd.DataFrame, target: str = None) -> dict:
            "missing": missing_report(d), "duplicates": duplicates_report(d),
            "small_group_below": small_cutoff(d),
            "list_columns": {str(c): s for c in d.columns if (s := looks_like_list(d[c]))},
+           "code_lists": {str(c): x for c in d.columns if (x := _code_list(d[c]))},
            "date_coverage": {str(c): date_coverage(d[c]) for c in d.select_dtypes(include="datetime").columns},
            "leakage": {}}
     if target is not None and target in d.columns:
@@ -725,7 +734,22 @@ def data_check_notes(check: dict, target: str = None) -> list:
     """the facts from data_check() that find_data_issues() does not already give the model"""
     notes = [f"Small-group cutoff for this data: {check['small_group_below']} rows (small_cutoff(d)). "
              "Groups below it are 'too few rows': never rank or recommend them."]
+    codes = check.get("code_lists") or {}
+    for col, x in codes.items():  # lists of short codes (chocolate ingredients): the counts, and the empty rows
+        shown = ", ".join(f"{k} {n:,}" for k, n in list(x["codes"].items())[:15])
+        plain = {k: re.sub(r"[^A-Za-z0-9]", "", k) for k in x["codes"]}
+        marked = next((k for k, b in plain.items() if b != k and b in x["codes"]), None)  # 'S*' beside 'S'
+        exact = f"Codes are exact: '{marked}' is not '{plain[marked]}'; " if marked else ""
+        notes.append(f"'{col}' holds lists of short codes (e.g. '{x['example']}'"
+                     + ("; the leading number is how many codes the row lists, not a code" if x["count_prefix"] else "")
+                     + f"). Rows that list each code: {shown}. {exact}test one with "
+                     f"has_item(d['{col}'], '{marked or next(iter(x['codes']))}'), count all with count_by(d, '{col}', sep=',')."
+                     + (f" {x['empty']:,} rows list no code (blank): a share of rows with a code uses the "
+                        f"{x['listed']:,} rows that list codes as its base, not all {x['listed'] + x['empty']:,}; say "
+                        f"which base." if x["empty"] else ""))
     for col, share in check["list_columns"].items():
+        if col in codes:
+            continue
         notes.append(f"'{col}' holds comma lists ({100 * share:.0f}% of values look like 'A, B'): count items "
                      f"with count_by(d, '{col}', sep=','), test one item with has_item.")
     p = check["profile"]
@@ -1224,6 +1248,9 @@ def error_hint(error: str, df: pd.DataFrame) -> str:
             if df is not None else []
         return ("A column holds numbers stored as text. Convert it first with d[col] = to_number(d[col]) "
                 "(dates: to_dates), then compute." + (f" Text columns that look numeric: {text_cols}." if text_cols else ""))
+    if kind == "EmptyResult" and "Your code printed this" in (error or ""):
+        return ("The code printed values but never set `result`. End with result = <the answer> (a number, dict "
+                "or table) built from the same variables you printed; print() alone is never shown.")
     if kind == "EmptyResult" or re.search(r"out of bounds|empty sequence|no objects to concatenate|"
                                           r"zero-size array|division by zero|found array with 0 sample", low):
         head = shorten(df.head(3)).to_string() if df is not None else ""
@@ -1809,8 +1836,11 @@ class DataAnalystAgent:
                 self.last_chart = chart_file
                 output += f"تم حفظ الرسم في {chart_file}\n"
             if not out["chart"] and _empty(out["output"]):
-                return code, None, (f"{warning_text}\nEmptyResult: the code ran but `result` is empty or not "
-                                    f"set ({str(out['output'])[:80]!r}).").strip()
+                printed = (out.get("printed") or "").strip()
+                seen = (f"\nYour code printed this, but print() is not the answer:\n{printed}" if printed else "")
+                return code, None, (f"{warning_text}{seen}\nEmptyResult: the code ran but `result` is empty or not "
+                                    f"set ({str(out['output'])[:80]!r})."
+                                    + (" Now set `result` from the printed values above." if printed else "")).strip()
             return code, output + (out["output"] or ""), None
         finally:
             cleanup(out)

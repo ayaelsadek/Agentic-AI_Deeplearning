@@ -51,7 +51,7 @@ __all__ = ["count_by", "looks_like_list", "is_missing", "parse_check", "has_item
            "compare_two", "pareto", "top_correlations", "over_time", "growth", "cohort_retention", "bar_chart",
            "line_chart", "scatter_chart", "hist_chart", "forecast"]
 
-VERSION = "2026-12-13.2"
+VERSION = "2026-12-13.3"
 _SMALL = {"cutoff": None}  # this data's small-group cutoff, set by the sandbox before the model's code runs
 
 
@@ -183,11 +183,53 @@ def _text(s: pd.Series) -> pd.Series:
     return out.where(s.notna())
 
 
+_COUNT_PREFIX = re.compile(r"^\s*(\d+)\s*[-–:]\s*")
+
+
+def _strip_count(s: pd.Series, sep: str = ",") -> pd.Series:
+    """a list written after its own item count ("4- B,S,C,L", chocolate ingredients): the "4-" is dropped, so
+    the first item is "B", not "4- B". Only when 80%+ of the values start that way AND the number is the
+    item count on 80%+ of them; any other column comes back unchanged."""
+    if not (s.dtype == object or pd.api.types.is_string_dtype(s)):
+        return s
+    v = s.dropna().astype(str)
+    if v.empty:
+        return s
+    n = v.str.extract(_COUNT_PREFIX)[0]
+    if n.notna().mean() < 0.8:
+        return s
+    body = v.str.replace(_COUNT_PREFIX, "", regex=True)
+    items = body.str.split(re.escape(sep), regex=True).apply(lambda L: len([x for x in L if x.strip()]))
+    if (n.dropna().astype(int) == items[n.notna()]).mean() < 0.8:
+        return s
+    return s.where(s.isna(), s.astype(str).str.replace(_COUNT_PREFIX, "", regex=True))
+
+
 def _items(s: pd.Series, sep: str) -> pd.Series:
-    """'A, B, A' -> one row per distinct item (index kept), empty items dropped"""
-    x = s.dropna().astype(str).str.split(re.escape(sep), regex=True)
+    """'A, B, A' -> one row per distinct item (index kept), empty items dropped; "4- B,S" -> B, S"""
+    x = _strip_count(s, sep).dropna().astype(str).str.split(re.escape(sep), regex=True)
     x = x.apply(lambda L: list(dict.fromkeys(i.strip() for i in L if i.strip())))
     return x.explode().dropna()
+
+
+def code_list(s: pd.Series, sep: str = ",", most_codes: int = 40) -> dict:
+    """a list column of SHORT CODES ("4- B,S,C,L", "S*", "Sa"): {"codes": {code: rows that list it}, "listed": rows
+    with 1+ code, "empty": rows with no code (blank, placeholder or nothing after the count), "count_prefix": the
+    values start with their item count, "example": one value}. {} for any other column. Not for the model's code."""
+    if not (s.dtype == object or pd.api.types.is_string_dtype(s)) or not looks_like_list(s, sep):
+        return {}
+    body = _strip_count(s, sep)
+    prefix = body is not s
+    items = _items(body[~is_missing(body)], sep)
+    if items.empty:
+        return {}
+    short = items.str.replace(r"[*+^°']", "", regex=True).str.len().le(3)
+    codes = items.value_counts()
+    if short.mean() < 0.9 or len(codes) > most_codes:
+        return {}
+    listed = int(items.index.nunique())
+    return {"codes": {str(k): int(v) for k, v in codes.items()}, "listed": listed, "empty": int(len(s) - listed),
+            "count_prefix": bool(prefix), "example": str(s.dropna().astype(str).iloc[0])}
 
 
 # ------------------------------------------------------------------ counting
@@ -259,7 +301,7 @@ def has_item(s: pd.Series, item: str, sep: str = ",", case: bool = False) -> pd.
     compares them exactly. Matching nothing gives a ZeroMatch warning with the closest real items, which
     the agent's checks send back to the code (demo run 11, Q3: 0% work from home, really about 31%)."""
     want = _norm_item(item, case)
-    lists = s.fillna("").astype(str).str.split(re.escape(sep), regex=True)
+    lists = _strip_count(s, sep).fillna("").astype(str).str.split(re.escape(sep), regex=True)
     out = lists.apply(lambda L: want in {_norm_item(x, case) for x in L})
     if want and not out.any():
         _zero_match(item, [x for L in lists for x in L])

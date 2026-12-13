@@ -1869,6 +1869,61 @@ def test_unsure_column_asks_the_model_once():
         cls.generate = saved
 
 
+def _bars(n: int = 600, empty: int = 30) -> pd.DataFrame:
+    """chocolate-like: ingredients written after their own count ("4- B,S,C,L"), a rare 'S*' beside 'S', blanks"""
+    rng = np.random.default_rng(3)
+    codes, p = ["B", "S", "C", "L", "V", "S*", "Sa"], [.97, .9, .66, .2, .14, .05, .02]
+    vals = []
+    for i in range(n):
+        if i < empty:
+            vals.append(np.nan)
+            continue
+        items = [c for c, q in zip(codes, p) if rng.random() < q] or ["B"]
+        vals.append(f"{len(items)}- " + ",".join(items))
+    return pd.DataFrame({"company": [f"C{i % 90}" for i in range(n)], "ingredients": vals})
+
+
+def test_code_list_note_counts_codes_and_empty_rows():
+    """ch04 / ch07: a list of short codes gets its counts at load, the exact codes ('S*' is not 'S') and how many
+    rows list nothing (the base of a share); the leading count is not part of the first code"""
+    import data_analyst_agent as daa
+    import helpers
+    d = _bars()
+    a = daa.DataAnalystAgent(api_key="test-no-calls", language="English")
+    a.df = d
+    notes = "\n".join(a.find_data_issues())
+    line = next(n for n in notes.splitlines() if n.startswith("'ingredients' holds lists of short codes"))
+    b = int(helpers.has_item(d["ingredients"], "B").sum())
+    assert f"B {b:,}" in line and "S* " in line and "'S*' is not 'S'" in line, line
+    assert "the leading number is how many codes" in line and "30 rows list no code" in line
+    assert "uses the 570 rows that list codes as its base, not all 600" in line
+    assert "holds comma lists" not in notes                       # one note, not two
+    items = helpers.count_by(d, "ingredients", sep=",")["ingredients"].tolist()
+    assert not any(str(x)[:1].isdigit() for x in items), items      # never "4- B"
+    assert helpers.has_item(d["ingredients"], "S*").sum() < helpers.has_item(d["ingredients"], "S").sum()
+    plain = pd.Series(["Rice, Beans", "Cheese, Sour Cream, Lettuce", "Chips"] * 20)
+    assert helpers.code_list(plain) == {}                            # words, not codes: the usual list note
+    keep = pd.Series(["10- a, b", "x, y"] * 10)                       # a number that is not the count: unchanged
+    assert helpers._strip_count(keep).equals(keep)
+
+
+def test_printed_output_goes_to_the_next_try_when_result_is_empty():
+    """ch07: the code only print()ed its answer; the retry gets what was printed (capped), not a blind EmptyResult"""
+    import data_analyst_agent as daa
+    import sandbox
+    a = daa.DataAnalystAgent(api_key="test-no-calls", language="English")
+    a.df = pd.DataFrame({"x": [1, 2, 3]})
+    code, out, err = a.execute_code("```python\nprint('bars with S*:', 76)\nprint('x' * 5000)\n```")
+    assert "Your code printed this" in err and "bars with S*: 76" in err, err
+    assert err.splitlines()[-1].startswith("EmptyResult") and len(err) < sandbox.PRINTED_MAX + 600
+    assert daa.error_signature(err)[0] == "EmptyResult"
+    assert "never set `result`" in daa.error_hint(err, a.df)
+    code, out, err = a.execute_code("```python\nx = 1\n```")       # nothing printed: as before
+    assert "printed" not in err and "matched NO rows" in daa.error_hint(err, a.df)
+    code, out, err = a.execute_code("```python\nprint('hi')\nresult = 5\n```")
+    assert err is None and "hi" not in out
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

@@ -54,6 +54,9 @@ WRITE_METHODS = {"savefig", "to_csv", "to_excel", "to_parquet", "to_json", "to_h
                  "save", "savez", "savetxt", "imsave"}
 
 
+
+PRINTED_MAX = 2000  # characters of print() output kept for the next try
+
 def check_code(code: str) -> list:
     """list of problems in plain words; [] means the code may run"""
     try:
@@ -142,6 +145,7 @@ def run_sandboxed(code: str, df, timeout: int = 120, memory_mb: int = 3072, mode
         os.makedirs("charts", exist_ok=True)
         chart = os.path.join(work, "chart.png")
     out = {"output": report.get("output"), "error": report.get("error"), "struct": report.get("struct"),
+           "printed": report.get("printed") or "",
            "warnings": report.get("warnings", []), "chart": chart, "_work": work}
     if mode == "clean" and not out["error"]:
         try:
@@ -554,7 +558,10 @@ def _child(work: str) -> None:
     scope = {"df": df, "pd": pd, "np": np, "plt": plt, **helper_functions()}
     _set_cutoff(df)
     undo = _watch_filters() if mode != "clean" else None
-    with warnings.catch_warnings(record=True) as caught:
+    import contextlib
+    import io
+    printed = io.StringIO()  # what the code print()ed: sent back when `result` is empty (chocolate ch07)
+    with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(printed):
         warnings.simplefilter("always")
         try:
             exec(compile(code, "<analysis>", "exec"), scope)
@@ -582,6 +589,8 @@ def _child(work: str) -> None:
             report["error"] = traceback.format_exc(limit=3).replace('File "<analysis>"', "File <your code>")
     if undo:
         undo()
+    text = printed.getvalue()
+    report["printed"] = text if len(text) <= PRINTED_MAX else text[:PRINTED_MAX] + f"\n... ({len(text):,} characters in all)"
     def ours(w):  # the helpers' checks (ZeroMatch, LossyParse, MixedUnits): never pushed out by other warnings
         return str(w.message).startswith(("ZeroMatch", "LossyParse", "MixedUnits"))
     zero = [w for w in caught if ours(w)]
