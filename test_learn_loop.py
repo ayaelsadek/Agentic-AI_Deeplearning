@@ -21,8 +21,15 @@ def _tables(tmp):
     shop = pd.DataFrame({"item": ["Tea", "Cake", "Bread", "Milk"] * 10, "price": [2.5, 4.0, 3.0, 1.5] * 10})
     pay = pd.DataFrame({"job": [f"Job {i}" for i in range(40)],
                         "pay": [f"${20 + i}/hour" for i in range(25)] + [f"${50 + i},000/year" for i in range(15)]})
+    # two look-alike columns (ch03) and a column of short codes (ch07), like the chocolate data
+    country = ["Vietnam"] * 10 + ["Peru"] * 10 + ["Ghana"] * 10 + ["Ecuador"] * 10
+    bars = pd.DataFrame({
+        "country_of_origin": country,
+        "specific_origin": ["Ben Tre", "Dak Lak"] * 5 + ["Peru"] * 10 + ["Ghana"] * 10 + ["Ecuador"] * 10,
+        "ingredients": ["3- B,S*,C"] * 10 + ["3- B,S,C"] * 30,
+        "rating": [3.8] * 10 + [3.6] * 10 + [3.0] * 10 + [2.8] * 10})
     paths = {}
-    for name, df in (("films", films), ("shop", shop), ("pay", pay)):
+    for name, df in (("films", films), ("shop", shop), ("pay", pay), ("bars", bars)):
         paths[name] = os.path.join(tmp, name + ".csv")
         df.to_csv(paths[name], index=False)
     return paths
@@ -42,6 +49,13 @@ def _datasets(paths):
              "ref": 'p = df["pay"].astype(str)\nh = pd.to_numeric(p.str.extract(r"\\$(\\d+)/hour")[0], errors="coerce")\n'
                     'result = {"median_hourly": float(h.median())}'},
             {"id": "p02", "q": "How many jobs are listed?", "ref": 'result = {"rows": len(df)}'}]},
+        "bars": {"file": paths["bars"], "helpers": HELP, "questions": [
+            {"id": "b01", "q": "Which 2 origins get the highest average rating?",
+             "ref": 'g = df.groupby("country_of_origin")["rating"].mean().sort_values(ascending=False).head(2)\n'
+                    'result = {k: round(float(v), 3) for k, v in g.items()}\nresult["_names"] = list(g.index)'},
+            {"id": "b02", "q": "Do bars with a sugar substitute in the ingredients rate differently?",
+             "ref": 'sub = df["ingredients"].str.contains("S*", regex=False)\n'
+                    'result = {"substitute": float(df.loc[sub, "rating"].mean()), "sugar": float(df.loc[~sub, "rating"].mean())}'}]},
     }
 
 
@@ -51,10 +65,22 @@ NAIVE = {
     "median hourly": 'v = pd.to_numeric(df["pay"].astype(str).str.replace(r"[^\\d.]", "", regex=True), errors="coerce")\n'
                      'result = {"median": float(v.median())}',
 }
+NAIVE.update({
+    "2 origins": 'g = df.groupby("specific_origin")["rating"].agg(["mean", "count"]).sort_values("mean", ascending=False).head(2)\n'
+                 'result = {k: {"mean": round(float(r["mean"]), 3), "n": int(r["count"])} for k, r in g.iterrows()}',
+    "sugar substitute": 'print(df["ingredients"].value_counts())',
+})
+NEED = {"median budget": "mixes units", "median hourly": "mixes units", "2 origins": "Some columns look alike",
+        "sugar substitute": "must always end by setting `result`"}
 GOOD = {
     "median budget": USD + 'result = {"median": float(usd.median()), "n": int(usd.notna().sum())}',
     "median hourly": 'p = df["pay"].astype(str)\nh = pd.to_numeric(p.str.extract(r"\\$(\\d+)/hour")[0], errors="coerce")\n'
                      'result = {"median_hourly": float(h.median()), "n": int(h.notna().sum())}',
+    "2 origins": 'g = df.groupby("country_of_origin")["rating"].agg(["mean", "count"]).sort_values("mean", ascending=False).head(2)\n'
+                 'result = {k: {"mean": round(float(r["mean"]), 3), "n": int(r["count"])} for k, r in g.iterrows()}',
+    "sugar substitute": 'sub = df["ingredients"].str.contains("S*", regex=False)\n'
+                        'result = {"substitute": float(df.loc[sub, "rating"].mean()), '
+                        '"sugar": float(df.loc[~sub, "rating"].mean()), "n_substitute": int(sub.sum())}',
 }
 PLAIN = {
     "how many sales": 'result = {"rows": len(df)}',
@@ -85,7 +111,8 @@ def fake_factory(mode="learns", prompts=None):
             ruled = "mixes units" in system
             for key in NAIVE:
                 if key in q:
-                    return "```python\n" + (GOOD[key] if ruled and mode != "ignores" else NAIVE[key]) + "\n```"
+                    use = NEED[key] in system and mode != "ignores"
+                    return "```python\n" + (GOOD[key] if use else NAIVE[key]) + "\n```"
             for key, code in PLAIN.items():
                 if key in q:
                     if ruled and mode == "breaks":
@@ -251,6 +278,57 @@ def test_held_out_questions_never_make_rules():
                  "detail": "off", "code": NAIVE["median budget"], "result": "{'median': 750}", "held_out": True}]
         assert loop.run("films", rows=rows) == {}
         assert loop.rules.rules == {} and loop.report["failures"][0]["held_out"]
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_look_alike_columns_and_code_lists_are_found():
+    tmp = tempfile.mkdtemp()
+    try:
+        bars = pd.read_csv(_tables(tmp)["bars"])
+        kinds = {f["kind"]: f for f in ll.own_facts(bars)}
+        sim = kinds["similar_columns"]
+        assert {sim["column"], sim["other"]} == {"country_of_origin", "specific_origin"}, sim
+        assert "S* 10" in kinds["code_list"]["detail"] and "B 40" in kinds["code_list"]["detail"], kinds["code_list"]
+        # same name word, different kinds of values (a name and a price): not look-alikes
+        shop = pd.DataFrame({"item_name": ["Tea", "Cake", "Bread"] * 10, "item_price": ["$1", "$2", "$3"] * 10})
+        assert not ll.detect_similar_columns(shop)
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_wrong_column_and_explore_only_are_classified():
+    tmp = tempfile.mkdtemp()
+    try:
+        bars = pd.read_csv(_tables(tmp)["bars"])
+        facts = ll.own_facts(bars)
+        d = ll.classify({"status": "OK", "grade": "wrong", "detail": "names not found: ['Vietnam', 'Peru']",
+                         "code": NAIVE["2 origins"], "result": "{'Ben Tre': 3.8}"}, facts, bars.columns, bars)
+        assert d["cls"] == "wrong_column" and "`country_of_origin`" in d["evidence"], d
+        d = ll.classify({"status": "FAILED", "grade": "crashed", "detail": "EmptyResult: the code ran but `result` is empty",
+                         "code": NAIVE["sugar substitute"], "result": "EmptyResult"}, facts, bars.columns, bars)
+        assert d["cls"] == "explore_only" and d["fact"]["kind"] == "code_list", d
+        # an unknown failure now says what the loop saw, not only "no fixed signal"
+        d = ll.classify({"status": "OK", "grade": "wrong", "detail": "off: x", "code": 'df["rating"].mean()',
+                         "result": "{}"}, facts, bars.columns, bars)
+        assert d["cls"] == ll.NEEDS_PERSON and "code uses `rating`" in d["evidence"], d
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_loop_learns_the_wrong_column_and_explore_only_rules():
+    tmp = tempfile.mkdtemp()
+    try:
+        prompts = []
+        loop = _loop(tmp, prompts=prompts)
+        report = loop.cycle("bars")
+        for rid in ("rule:wrong_column", "rule:explore_only"):
+            rule = loop.rules.rules[rid]
+            assert rule["status"] == "active", rule
+        assert any("`country_of_origin`" in p and "`specific_origin`" in p for p in prompts)
+        assert any("holds short codes" in p and "S* 10" in p for p in prompts)
+        text = open(report, encoding="utf-8").read()
+        assert "wrong_column" in text and "explore_only" in text
     finally:
         shutil.rmtree(tmp)
 

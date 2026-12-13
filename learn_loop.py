@@ -29,6 +29,7 @@
 # The loop never edits helpers.py, answer_checks.py, data_analyst_agent.py, sandbox.py or the golden sets.
 # Rules live in learned_rules.json (or LEARNED_RULES_FILE). The app never loads them: only promoted code reaches it.
 import argparse
+import ast
 import difflib
 import json
 import os
@@ -219,6 +220,67 @@ def detect_grain(df: pd.DataFrame) -> list:
     return facts
 
 
+_NAME_STOP = {"name", "names", "type", "code", "date", "value", "values", "count", "total", "number", "with",
+              "from", "the", "and", "for", "per", "data", "info", "text", "desc", "description", "status", "flag"}
+
+
+def _name_words(c: str) -> set:
+    return {w for w in re.split(r"[^a-z]+", str(c).lower()) if len(w) >= 4 and w not in _NAME_STOP}
+
+
+def detect_similar_columns(df: pd.DataFrame) -> list:
+    """two text columns whose names share a word ('country_of_bean_origin' / 'specific_bean_origin_or_bar_name'):
+    a question that says 'origin' fits both, and picking the wrong one gives a confident wrong answer"""
+    def is_label(c):  # names or categories, not amounts or dates written as text
+        v = _text_values(df[c], 5000)
+        return not v.empty and v.str.contains(r"\d").mean() < 0.5
+
+    text = [c for c in df.columns if _is_text(df[c]) and df[c].nunique() > 1 and is_label(c)]
+    facts = []
+    for i, a in enumerate(text):
+        for b in text[i + 1:]:
+            shared = _name_words(a) & _name_words(b)
+            if not shared:
+                continue
+            va, vb = set(df[a].dropna().astype(str).str.strip()), set(df[b].dropna().astype(str).str.strip())
+            top = set(df[a].value_counts().head(20).index.astype(str)) | set(df[b].value_counts().head(20).index.astype(str))
+            if len({x for x in top if x in va and x in vb}) < 2:
+                continue  # look-alike names but different kinds of values: not easy to confuse
+            na, nb = df[a].nunique(), df[b].nunique()
+            gen, spec = (a, b) if na <= nb else (b, a)
+
+            def show(c):
+                top = df[c].value_counts().head(3).index
+                return f"`{c}` ({df[c].nunique():,} values, e.g. " + ", ".join(str(x)[:25] for x in top) + ")"
+            facts.append({"kind": "similar_columns", "column": str(gen), "other": str(spec),
+                          "word": sorted(shared)[0], "detail": f"{show(gen)} and {show(spec)} both look like "
+                          f"'{' '.join(sorted(shared))}'", "counts": {}, "examples": [str(gen), str(spec)]})
+    return facts[:4]
+
+
+_PREFIX = re.compile(r"^\s*\d+\s*[-:]\s*")  # '4- B,S,C,L': a count in front of the list
+
+
+def detect_code_list(col: str, s: pd.Series) -> list:
+    """a column of short codes in a list ('B,S,C,L'): the agent must see which codes exist before it can
+    answer about one ('S*' = a sweetener other than sugar). Also says how many rows are empty."""
+    v = _text_values(s)
+    if v.empty or v.str.len().median() > 40:
+        return []
+    body = v.str.replace(_PREFIX, "", regex=True)
+    if body.str.contains(r"[,;|]").mean() < 0.5:
+        return []
+    tok = body.str.split(r"\s*[,;|]\s*").explode().str.strip()
+    tok = tok[tok != ""]
+    if tok.empty or (tok.str.len() <= 3).mean() < 0.9 or not 3 <= tok.nunique() <= 40:
+        return []
+    counts = tok.value_counts()
+    empty = int(s.isna().sum() + (s.astype(str).str.strip() == "").sum())
+    detail = ", ".join(f"{k} {c:,}" for k, c in counts.head(15).items()) + f" (rows with no value: {empty:,})"
+    return [{"kind": "code_list", "column": col, "detail": detail, "counts": counts.head(15).to_dict(),
+             "examples": list(v.head(2)), "empty": empty}]
+
+
 def own_facts(df: pd.DataFrame) -> list:
     facts = []
     for c in df.columns:
@@ -234,7 +296,8 @@ def own_facts(df: pd.DataFrame) -> list:
             facts += detect_mixed_formats(str(c), v)
         facts += detect_placeholders(str(c), v)
         facts += detect_name_variants(str(c), v)
-    return facts + detect_grain(df)
+        facts += detect_code_list(str(c), s)
+    return facts + detect_grain(df) + detect_similar_columns(df)
 
 
 def data_facts(df: pd.DataFrame) -> list:
@@ -242,14 +305,16 @@ def data_facts(df: pd.DataFrame) -> list:
     try:
         from answer_checks import column_facts  # noqa: F401  (built elsewhere; same fact shape expected)
         ext = column_facts(df)
-        if isinstance(ext, list) and all(isinstance(f, dict) and "kind" in f and "column" in f for f in ext):
-            return ext
+        if not (isinstance(ext, list) and all(isinstance(f, dict) and "kind" in f and "column" in f for f in ext)):
+            ext = []
     except Exception:
-        pass
+        ext = []
     try:
-        return own_facts(df)
+        own = own_facts(df)
     except Exception:
-        return []  # facts are help, never a reason to stop
+        own = []  # facts are help, never a reason to stop
+    have = {(f["kind"], f["column"]) for f in ext}
+    return ext + [f for f in own if (f["kind"], f["column"]) not in have]
 
 
 # ================================================================== 2. diagnose: one failure class per failure
@@ -275,6 +340,13 @@ CLASSES = {
     "repeated_id": {"fact": "repeated_id", "text":
         "Rows are lines, not whole records: {detail}. Count distinct `{col}` when the question counts orders, "
         "invoices or customers, and call rows 'lines'."},
+    "wrong_column": {"fact": "similar_columns", "text":
+        "Some columns look alike: {detail}. Before you group, filter or rank, check which one holds what the "
+        "question names (look at a few values of each), use that one, and say in the answer which column you used."},
+    "explore_only": {"fact": "any", "text":
+        "Your code must always end by setting `result`. Never answer with print() only: if you need to look at "
+        "values first (for example the codes in a column), find them AND compute the answer in the same code, "
+        "and put both in `result`.{extra}"},
     "name_variants": {"fact": "name_variants", "text":
         "Column `{col}` writes the same value in more than one way ({detail}). Merge them before counting or "
         "ranking, and say which you merged."},
@@ -295,7 +367,48 @@ def _empty_signal(row: dict) -> bool:
                 or re.search(r"zero rows|no rows|0 rows|case[- ]mismatch|matches nothing|empty", conf))
 
 
-def classify(row: dict, facts: list, columns) -> dict:
+def _missing_names(row: dict) -> list:
+    m = re.search(r"names not found:\s*(\[.*?\])", str(row.get("detail", "")))
+    try:
+        return [str(x) for x in ast.literal_eval(m.group(1))] if m else []
+    except Exception:
+        return []
+
+
+def _column_with(df, names) -> tuple:
+    """the text column that holds most of the expected names -> (column, how many rows)"""
+    if df is None or not names:
+        return None, 0
+    best, hits = None, 0
+    for c in df.columns:
+        if not _is_text(df[c]):
+            continue
+        v = df[c].astype(str).str.strip()
+        n = int(v.isin(names).sum()) or int(v.str.contains("|".join(map(re.escape, names)), regex=True).sum() > 0)
+        if n > hits:
+            best, hits = str(c), n
+    return best, hits
+
+
+def _evidence(row: dict, facts: list, used: set, df) -> str:
+    """for 'needs a person': what the loop could see, so a person starts from evidence, not from zero"""
+    bits = []
+    names = _missing_names(row)
+    if names:
+        c, n = _column_with(df, names)
+        bits.append(f"expected names {names} " + (f"are in `{c}` ({n:,} rows)" if c else "are in no column"))
+    bits.append("code uses " + (", ".join(f"`{c}`" for c in sorted(used)) or "no column by name"))
+    on = [f"{f['kind']} on `{f['column']}`" for f in facts if f["column"] in used]
+    if on:
+        bits.append("data facts on those columns: " + ", ".join(on))
+    bits.append(f"grader: {str(row.get('detail', ''))[:120]}")
+    issues = (row.get("confidence") or {}).get("issues") or []
+    if issues:
+        bits.append("reviewer: " + ", ".join(map(str, issues))[:160])
+    return "; ".join(bits)
+
+
+def classify(row: dict, facts: list, columns, df=None) -> dict:
     """-> {"cls", "fact" (or None), "evidence"}; cls None = a system failure (never a lesson)"""
     from dev_lessons import is_system_failure
     detail = f"{row.get('detail', '')} {row.get('explanation', '')[:300]}"
@@ -306,6 +419,26 @@ def classify(row: dict, facts: list, columns) -> dict:
 
     def pick(kind):
         return next((f for f in on_used if f["kind"] == kind), None)
+
+    # never set `result` (often: looked at the data with print() and stopped there)
+    if "EmptyResult" in str(row.get("detail", "")) + str(row.get("result", "")) and \
+            not re.search(r"^\s*result\s*=", code, re.MULTILINE):
+        how = "printed values and stopped" if "print(" in code else "never set it"
+        return {"cls": "explore_only", "fact": pick("code_list"), "evidence": f"the code {how}: no `result`"}
+
+    # the expected names live in another column than the one the code used
+    names = _missing_names(row)
+    if names and df is not None:
+        right, hits = _column_with(df, names)
+        if right and right not in used and hits:
+            near = next((f for f in facts if f["kind"] == "similar_columns"
+                         and {f["column"], f.get("other")} & {right} and {f["column"], f.get("other")} & used), None)
+            wrong = sorted(used)[0] if used else "?"
+            fact = near or {"kind": "similar_columns", "column": right, "other": wrong, "word": "",
+                            "detail": f"`{right}` and `{wrong}`", "counts": {}, "examples": [right, wrong]}
+            return {"cls": "wrong_column", "fact": fact,
+                    "evidence": f"expected names {names} are in `{right}` ({hits:,} rows); the code used "
+                                f"{', '.join(f'`{c}`' for c in sorted(used)) or 'another column'}"}
 
     # the sandbox's own run warnings (fixes thread, version 2026-12-13.2): 'ZeroMatch:', 'MixedUnits:', 'LossyParse:'
     warn = " ".join(map(str, row.get("warnings") or [])) + " " + str(row.get("result") or "")
@@ -335,9 +468,7 @@ def classify(row: dict, facts: list, columns) -> dict:
     f = pick("repeated_id")
     if f and re.search(r"len\(d(f)?\)|\.shape\[0\]|\.size\(\)", code):
         return {"cls": "repeated_id", "fact": f, "evidence": f"the code counts rows while `{f['column']}` repeats"}
-    issues = (row.get("confidence") or {}).get("issues") or []
-    return {"cls": NEEDS_PERSON, "fact": None,
-            "evidence": "no fixed signal" + (f"; reviewer said: {', '.join(issues)}" if issues else "")}
+    return {"cls": NEEDS_PERSON, "fact": None, "evidence": _evidence(row, facts, used, df)}
 
 
 # ================================================================== 3. the rule book
@@ -373,8 +504,12 @@ class RuleBook:
     @staticmethod
     def render(rule: dict, fact: dict = None) -> str:
         f = fact or {}
-        return rule["template"].format(col=f.get("column", "?"), detail=str(f.get("detail", ""))[:160],
-                                       qty=f.get("qty", "quantity"), entity="records")
+        extra = ""
+        if f.get("kind") == "code_list":
+            extra = f" Column `{f['column']}` holds short codes: {str(f.get('detail', ''))[:200]}."
+        detail_len = 400 if f.get("kind") == "similar_columns" else 160
+        return rule["template"].format(col=f.get("column", "?"), detail=str(f.get("detail", ""))[:detail_len],
+                                       qty=f.get("qty", "quantity"), entity="records", extra=extra)
 
     def applicable(self, facts: list, force=()) -> list:
         """(rule, fact) pairs to show for this data: active rules (and forced candidates) whose kind of fact is here"""
@@ -383,9 +518,13 @@ class RuleBook:
             if not (r["status"] == "active" or r["id"] in force):
                 continue
             if r["fact_kind"] == "any":
-                out.append((r, None))
+                out.append((r, next((f for f in facts or [] if f["kind"] == "code_list"), None)
+                            if r["cls"] == "explore_only" else None))
                 continue
-            f = next((f for f in facts or [] if f["kind"] == r["fact_kind"]), None)
+            same = [f for f in facts or [] if f["kind"] == r["fact_kind"]]
+            if r["fact_kind"] == "similar_columns" and len(same) > 1:  # show every look-alike pair, not one
+                same = [dict(same[0], detail="; ".join(x["detail"] for x in same[:3]))]
+            f = same[0] if same else None
             if f:
                 out.append((r, f))
         out.sort(key=lambda x: (x[0]["id"] not in force, -x[0]["helped"]))
@@ -510,7 +649,7 @@ class Loop:
         self.report["rows"] = [{k: r.get(k) for k in ("id", "grade", "detail", "held_out")} for r in rows]
         new = {}
         for r in rows:
-            d = classify(r, facts, raw.columns) if not _passed(r) else {"cls": "passed"}
+            d = classify(r, facts, raw.columns, raw) if not _passed(r) else {"cls": "passed"}
             self.rules.track(r.get("shown", []), d["cls"], _passed(r))
             if _passed(r):
                 continue
@@ -665,6 +804,9 @@ DRAFT_CHECKS = {
     "unit_price": "a plain sum of a unit_price column for revenue sends the code back once with the data note",
     "repeated_id": "a count of rows called orders / invoices / customers while the ID column repeats sends it back",
     "name_variants": "a ranking or count over a column with name variants, without merging them, gets a hint",
+    "wrong_column": "when the question's words fit two look-alike columns, the code step gets both columns with a few "
+                    "values each, and the answer must name the column it used",
+    "explore_only": "code that sets no `result` is sent back WITH what it printed, so the next try can use it",
 }
 
 
@@ -724,7 +866,7 @@ def report_text(rep: dict, rules: RuleBook, calls: int, budget: int) -> str:
     lines += ["", "## Proposals waiting for review", ""]
     lines += [f"- {p}" for p in rep["promoted"]] or ["- none"]
     need = [f for f in rep["failures"] if f["cls"] == NEEDS_PERSON]
-    lines += ["", "## For a person (no fixed signal)", ""]
+    lines += ["", "## For a person (no known class; what the loop saw)", ""]
     lines += [f"- {f['id']}: {f['evidence']}" for f in need] or ["- none"]
     if rep["skipped"]:
         lines += ["", "## Skipped", ""] + [f"- {s}" for s in rep["skipped"]]
