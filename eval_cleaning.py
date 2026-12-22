@@ -46,6 +46,11 @@ try:  # Arabic text in a Windows console
 except Exception:
     pass
 
+# run as a script, this file is "__main__"; other files import it as "eval_cleaning". Both names must be the
+# same module, or a case file's AnyOf is another class and right cells are graded as damage (bakery, 2026-12-22)
+if __name__ == "__main__":
+    sys.modules.setdefault("eval_cleaning", sys.modules["__main__"])
+
 SEED = 7
 DATA_DIRS = ["data", os.path.join("..", "datasets"), "datasets"]
 
@@ -92,7 +97,7 @@ def _number(v):
 def same(got, want, strict: bool = False) -> bool:
     """is the cleaned cell right? strict (a fault cell): text must match exactly; otherwise spaces at the
     ends and runs of spaces do not count, so trimming a cell that was not a fault is never damage"""
-    if isinstance(want, AnyOf):
+    if isinstance(want, AnyOf) or type(want).__name__ == "AnyOf":  # also an AnyOf from another copy of this file
         return any(same(got, w, strict) for w in want.values)
     if _missing(want) or _missing(got):
         return _missing(want) and _missing(got)
@@ -101,7 +106,9 @@ def same(got, want, strict: bool = False) -> bool:
         return abs(a - b) <= 1e-6 * max(1.0, abs(b))
     if isinstance(got, (pd.Timestamp, datetime)) or isinstance(want, (pd.Timestamp, datetime)):
         try:
-            return pd.Timestamp(got) == pd.Timestamp(want)
+            a, b = pd.Timestamp(got), pd.Timestamp(want)
+            # a date outside 1800-2200 is not a Gregorian date: "1445/06/19" (Hijri) read as the year 1445 is wrong
+            return a == b and all(1800 <= x.year <= 2200 for x in (a, b))
         except (ValueError, TypeError):
             return False
     if strict:
@@ -321,11 +328,53 @@ def case_ids_near_duplicates():
                  "exact copies of a row with the same id must go")
 
 
+def _sales(n=8):
+    return pd.DataFrame({"Product": ["Chicken Bowl", "Steak Burrito", "Chips", "Veggie Bowl", "Canned Soda",
+                                     "Chicken Taco", "Guacamole", "Salad"][:n],
+                         "Qty": [12, 7, 20, 5, 30, 9, 14, 4][:n],
+                         "Revenue": [131.4, 82.25, 43.0, 54.75, 37.5, 26.1, 35.0, 31.8][:n]})
+
+
+def case_total_row():
+    truth = _sales()
+    total = pd.DataFrame({"Product": ["Total"], "Qty": [truth["Qty"].sum()], "Revenue": [round(truth["Revenue"].sum(), 2)]})
+    dirty = pd.concat([truth, total], ignore_index=True).astype(object)
+    return _case("sheet_total_row", "trap", dirty, truth, [{"kind": "extra_row", "row": len(truth), "what": "total"}],
+                 list(range(len(truth))), "a hand-made sheet with a 'Total' row at the bottom: kept, every amount "
+                 "counts twice. The row must go")
+
+
+def case_product_named_total():
+    truth = _sales(6)
+    truth.loc[2, "Product"] = "Total"  # a real item called "Total" (a brand, a drink...): its numbers do not add up
+    return _case("product_named_total", "trap", truth.astype(object), truth, [], list(range(len(truth))),
+                 "a real product named 'Total' whose numbers are not a sum: the row must stay")
+
+
+def case_title_above_header():
+    truth = _sales(6)
+    dirty = pd.DataFrame([list(truth.columns)] + truth.astype(object).values.tolist(),
+                         columns=["Monthly sales report - March", "Unnamed: 1", "Unnamed: 2"])
+    return _case("sheet_title_row", "trap", dirty, truth, [{"kind": "extra_row", "row": 0, "what": "header"}],
+                 list(range(1, len(truth) + 1)), "a title above the real column names: the names are in the first "
+                 "row of data. The real header must be used and the title dropped")
+
+
+def case_empty_rows():
+    truth = _sales(6)
+    blank = pd.DataFrame([[np.nan] * 3] * 3, columns=truth.columns)
+    dirty = pd.concat([truth.iloc[:3], blank.iloc[:1], truth.iloc[3:], blank.iloc[1:]], ignore_index=True).astype(object)
+    faults = [{"kind": "extra_row", "row": i, "what": "empty"} for i in (3, 7, 8)]
+    return _case("sheet_empty_rows", "trap", dirty, truth, faults, [0, 1, 2, 4, 5, 6],
+                 "a spacer row and 2 empty rows at the end of a sheet: they must go")
+
+
 def build_cases(data_dir=None, ids=None) -> list:
     out = []
     for make in (lambda: case_telco(data_dir), lambda: case_chipotle_inject(data_dir),
                  lambda: case_online_retail(data_dir), case_arabic,
-                 case_keep_text, case_placeholders, case_ids_near_duplicates):
+                 case_keep_text, case_placeholders, case_ids_near_duplicates, case_total_row,
+                 case_product_named_total, case_title_above_header, case_empty_rows):
         c = make()
         if c is None:
             continue
@@ -401,7 +450,7 @@ def score_case(case: dict, clean: pd.DataFrame) -> dict:
             fail("missed_column_name", f"column name {f['dirty']!r} was not trimmed")
 
     mode, rows = _align(case, clean)
-    dup_faults = [f for f in faults if f["kind"] == "duplicate_row"]
+    dup_faults = [f for f in faults if f["kind"] in ("duplicate_row", "extra_row")]
     keep = case["keep"]
     if rows is None:
         out["rows_off"] = abs(len(clean) - len(truth)) or 1
@@ -422,7 +471,10 @@ def score_case(case: dict, clean: pd.DataFrame) -> dict:
     for f in dup_faults:
         out["faults"] += 1
         if f["row"] in kept:
-            fail("missed_duplicates", f"the exact copy at row {f['row']} was kept")
+            if f["kind"] == "extra_row":
+                fail(f"missed_{f['what']}_row", f"the {f['what']} row at row {f['row']} was kept")
+            else:
+                fail("missed_duplicates", f"the exact copy at row {f['row']} was kept")
         else:
             out["fixed"] += 1
 
@@ -458,7 +510,8 @@ def fixed_cleaner():
     import cleaning
 
     def run(path: str) -> dict:
-        df, log = cleaning.safe_steps(pd.read_csv(path))
+        p = cleaning.plan(pd.read_csv(path), chosen=[])  # fixed sheet steps only (empty rows), no suggestions
+        df, log = cleaning.safe_steps(p["table"])
         return {"status": "OK", "clean": df, "calls": 0, "log": log, "code": ""}
     return run
 
@@ -471,6 +524,9 @@ def agent_cleaner(model: str = None, learn: bool = False, mode: str = "hybrid"):
     key = None if mode == "model" or os.getenv("GROQ_API_KEY") else "hybrid-needs-no-key"
     agent = DataAnalystAgent(**({"model": model} if model else {}), **({"api_key": key} if key else {}))
     agent.memory = None
+    # this eval scores cleaning only: the privacy step (names, phones, addresses become labels at load) is not
+    # cleaning and would show as damaged cells (privacy.py has its own tests)
+    agent.hide_personal = False
     if learn:
         agent.enable_lessons()
 
@@ -598,7 +654,7 @@ def compare_runs(old: dict, new: dict) -> str:
     return "\n".join(lines)
 
 
-def log_held_out(rows: list, cases: list, meta: dict, force: bool = False) -> str:
+def log_held_out(rows: list, cases: list, meta: dict, force: bool = False, extra: str = "") -> str:
     """SCORE_LOG.md (score_log.py): one cleaning line for the held-out cases whose first run this is.
     force (--log-score): log every held-out case of the run, marked as a re-run when it was logged before"""
     import score_log
@@ -615,6 +671,8 @@ def log_held_out(rows: list, cases: list, meta: dict, force: bool = False) -> st
                 f"rows off {sum(r['rows_off'] for r in pick)}")
     if len(first) == len(pick):
         note.append(f"counted cleaning cases so far: {score_log.total('cleaning') + len(pick)}")
+    if extra:
+        note.append(extra)
     line = score_log.append("cleaning", ", ".join(r["id"] for r in pick), score_log.score_text(ok, len(pick), "cases"),
                             f"{meta.get('cleaner')} cleaning", "; ".join(note))
     print("SCORE_LOG.md: " + line.strip())
@@ -636,6 +694,7 @@ def main():
                    help="two saved runs: cases that broke, got fixed or stayed the same (no model calls)")
     p.add_argument("--log-score", action="store_true", help="log the held-out cases of this run even if logged before")
     p.add_argument("--no-log", action="store_true", help="never add this run to SCORE_LOG.md")
+    p.add_argument("--note", default="", help="text added to this run's SCORE_LOG.md line (why a re-run was logged)")
     p.add_argument("--held-out", action="store_true", help="also run the held-out cases (their first run is counted)")
     args = p.parse_args()
     if args.compare:
@@ -662,7 +721,7 @@ def main():
             "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "cases": [c["id"] for c in cases]}
     rows = run_all(cleaner, cases, meta, args.out)
     if not args.no_log:
-        log_held_out(rows, cases, meta, args.log_score)
+        log_held_out(rows, cases, meta, args.log_score, args.note)
 
 
 if __name__ == "__main__":

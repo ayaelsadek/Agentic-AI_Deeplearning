@@ -75,7 +75,8 @@ def test_fixed_steps_baseline():
     for the suggestion step, so only the cases with real copies fail"""
     rows = {r["id"]: r for r in (ec.run_case(c, ec.fixed_cleaner()) for c in ec.build_cases() if not c.get("held_out"))}
     for cid, r in rows.items():
-        assert r["damaged"] == 0 and set(r["classes"]) <= {"missed_duplicates"}, (cid, r["examples"])
+        assert r["damaged"] == 0 and set(r["classes"]) <= {"missed_duplicates", "missed_total_row",
+                                                           "missed_header_row", "lost_column"}, (cid, r["examples"])
     assert rows["arabic_names"]["passed"] and rows["keep_text"]["passed"] and rows["placeholders"]["passed"]
     assert rows["id_duplicates"]["classes"] == {"missed_duplicates": 2}
     if "chipotle_repeats" in rows:
@@ -277,6 +278,58 @@ def test_compare_two_runs():
     text = ec.compare_runs(old, new)
     assert "**Fixed (1)**\n- id_duplicates" in text and "**Broke (1)**\n- keep_text" in text, text
     assert "**Only in one run (1)**\n- placeholders" in text and "different cases" in text
+
+
+def test_hand_edited_sheets():
+    """total rows, a title above the header, empty rows (2026-12-22), and the traps next to them"""
+    import io
+    import cleaning
+    sales = pd.DataFrame({"Product": ["Bowl", "Taco", "Chips"], "Qty": [2, 3, 1], "Revenue": [10.0, 6.0, 2.0]})
+    tot = pd.concat([sales, pd.DataFrame({"Product": ["Grand Total:"], "Qty": [6], "Revenue": [18.0]})], ignore_index=True)
+    r = cleaning.apply(tot)
+    assert len(r["clean"]) == 3 and r["suggestions"][0]["id"] == "total_rows" and "row 5" in r["suggestions"][0]["text"]
+    assert len(cleaning.apply(tot, [])["clean"]) == 4  # the user can keep it
+    ar = pd.DataFrame({"المنتج": ["أ", "ب", "الإجمالي"], "الكمية": [2, 3, 5]})
+    assert len(cleaning.apply(ar)["clean"]) == 2
+    # subtotals per block, each closing the rows above it
+    sub = pd.DataFrame({"Region": ["A", "A", "Subtotal", "B", "B", "Subtotal"], "Sales": [1.0, 2.0, 3.0, 4.0, 5.0, 9.0]})
+    assert cleaning.total_rows(sub)["rows"] == [2, 5]
+    # traps: a product named Total whose numbers do not add up, a word "total" inside a longer name
+    trap = pd.DataFrame({"Product": ["Bowl", "Total", "Total Gym"], "Qty": [2, 4, 3], "Revenue": [10.0, 9.0, 6.0]})
+    assert cleaning.total_rows(trap) is None and len(cleaning.apply(trap)["clean"]) == 3
+    # a title above the header, and empty rows at the end
+    raw = pd.read_csv(io.StringIO("Sales report 2024,,\nProduct,Qty,Revenue\nBowl,2,10\nTaco,3,6\n,,\n,,\n"))
+    r = cleaning.apply(raw)
+    assert list(r["clean"].columns) == ["Product", "Qty", "Revenue"] and len(r["clean"]) == 2
+    assert pd.api.types.is_integer_dtype(r["clean"]["Qty"]) and r["suggestions"][0]["id"] == "header_row"
+    assert "Sales report 2024" in r["suggestions"][0]["text"]
+    assert list(cleaning.apply(raw, [])["clean"].columns)[0] == "Sales report 2024"  # untick: as loaded
+    # a normal file with one unnamed column (an index pandas wrote) is not a title
+    assert cleaning.header_suggestion(pd.DataFrame({"Unnamed: 0": [0, 1], "a": ["x", "y"], "b": [1, 2]})) is None
+    # empty rows are always removed, never a row with one value
+    e = pd.DataFrame({"a": ["x", None, None, "y"], "b": [1, None, 2, None]})
+    assert cleaning.apply(e)["clean"]["a"].tolist()[:1] == ["x"] and len(cleaning.apply(e)["clean"]) == 3
+
+
+def test_arabic_ids_and_hijri_dates():
+    import cleaning
+    d = pd.DataFrame({"الرقم المرجعي للصفقة": [101.0, 102.0, 102.0, 103.0], "السعر": [5, 7, 7, 9]})
+    sug = cleaning.suggest(cleaning.safe_steps(d)[0])
+    assert sug[0]["id"] == "duplicate_rows" and sug[0]["recommended"]
+    assert cleaning._unique_ids(pd.DataFrame({"رقم": [1.5, 2.5], "x": [1, 2]})) == []  # 1.5 is not an id
+    h = pd.DataFrame({"هجري": ["1445/06/19", "1445/07/01"], "ميلادي": ["2024/01/01", "2024/01/13"]})
+    clean, log = cleaning.safe_steps(h)
+    assert clean["هجري"].tolist() == ["1445/06/19", "1445/07/01"] and pd.api.types.is_datetime64_any_dtype(clean["ميلادي"])
+    assert any("Gregorian" in x["action"] for x in log)
+    assert not ec.same(pd.Timestamp("1445-06-19"), "1445/06/19")  # the grader does not accept it either
+
+
+def test_anyof_from_another_copy_of_the_module():
+    """eval_cleaning run as a script is __main__: a case file's AnyOf must still count (bakery, 2026-12-22)"""
+    class AnyOf:  # what `from eval_cleaning import AnyOf` gives when this file runs as __main__
+        def __init__(self, *values):
+            self.values = values
+    assert ec.same(2.4, AnyOf("2,40 €", 2.4)) and ec.same("2,40 €", AnyOf("2,40 €", 2.4))
 
 
 def test_scorecard_lists_cases_and_classes():

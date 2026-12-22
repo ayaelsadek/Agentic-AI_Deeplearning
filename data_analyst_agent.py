@@ -1613,7 +1613,7 @@ class DataAnalystAgent:
         if getattr(self, "df_raw", None) is None:
             return []
         import cleaning
-        return cleaning.suggest(cleaning.safe_steps(self.df_raw)[0])
+        return cleaning.suggestions_for(self.df_raw)
 
     def _clean_hybrid(self, apply=None) -> dict:
         """fixed safe steps + chosen suggestions, always from the raw table (so a new choice replaces the old)"""
