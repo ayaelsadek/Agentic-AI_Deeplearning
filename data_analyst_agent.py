@@ -22,6 +22,9 @@ from dotenv import load_dotenv
 from groq import Groq, APIError, APITimeoutError, RateLimitError
 
 from contextlib import contextmanager
+import privacy
+import sales_columns
+import sales_pack
 
 from llm_router import (CHAINS, PROVIDERS, LinkFailed, ModelUnavailable, QuotaUsed, MAX_TRIES_PER_CALL, as_link, call_compatible,
                         SLOW_SKIP, STEP_TIMEOUT, chain, list_models, provider_key, reset_seconds, resolve,
@@ -1370,6 +1373,8 @@ class DataAnalystAgent:
         self.history = []  # session log for export_session
         self.max_history = max_history
         self.df = None  # DataFrame لتخزين البيانات المحملة
+        self.hide_personal = True  # names / phones / emails become stable labels at load time (privacy.py)
+        self.privacy = {"columns": {}, "key": {}}  # which columns were hidden; the key never goes in a prompt
         self.df_info = None  # لتخزين معلومات DataFrame
         self.notes = []  # data issues found automatically at load time
         self.steps = []  # every question: status OK/FAILED + real result, used by the report
@@ -1420,11 +1425,18 @@ class DataAnalystAgent:
             else:
                 raise ValueError("نوع الملف غير مدعوم. استخدم csv أو excel.")
 
+            # personal data is replaced BEFORE anything is built from the data: the model sees samples, the
+            # first rows, cleaning suggestions and result tables, so the real values must already be gone
+            hidden = ""
+            if self.hide_personal:
+                self.df, self.privacy = privacy.hide_personal(self.df)
+                if self.privacy["columns"]:
+                    hidden = "\n" + privacy.summary(self.privacy)
             self.df_info = self.describe_df()
             self.df_raw = self.df.copy()  # original data, kept for undo and before/after
             self.cleaning = None
             self.notes = self.find_data_issues()
-            return f"تم تحميل الداتا بنجاح ,عندنا {self.df.shape[0]} صف و {self.df.shape[1]} عمود"
+            return f"تم تحميل الداتا بنجاح ,عندنا {self.df.shape[0]} صف و {self.df.shape[1]} عمود" + hidden
 
         except Exception as e:
             return f"خطأ في تحميل الداتا: {str(e)}"
@@ -1450,6 +1462,26 @@ class DataAnalystAgent:
         if c.get("status") != "OK" and self.df is not None:
             self.report_error("cleaning", c.get("error") or "", category=["cleaning"])
         return c
+
+    # ---------- the sales report pack (sales_columns.py, sales_pack.py) ----------
+    def sales_columns(self, use_model: bool = True) -> dict:
+        """which column is the order, date, product ... (rules first; the model only for roles still empty, and it
+        sees column names and pseudonymised examples). Show it to the user, then pass their answer to sales_pack."""
+        if self.df is None:
+            raise ValueError("No data loaded.")
+        s = sales_columns.match_columns(self.df)
+        prompt = sales_columns.model_prompt(self.df, s) if use_model else ""
+        if prompt:
+            with self.using("code"):
+                answer = self.generate("You match spreadsheet columns to roles. Answer JSON only.", prompt, temperature=0)
+            s = sales_columns.read_model_answer(answer, self.df, s)
+        return s
+
+    def sales_pack(self, mapping: dict) -> dict:
+        """the fixed metrics on the user's confirmed mapping ({role: column or None}). No model call."""
+        if self.df is None:
+            raise ValueError("No data loaded.")
+        return sales_pack.run_pack(self.df, sales_columns.confirm(mapping))
 
     def _clean_data(self) -> dict:
         """
@@ -2144,6 +2176,7 @@ class DataAnalystAgent:
         The code step uses strong coding models ONLY: when they are all used up, it stops honestly.
         """
         self.llm_calls = getattr(self, "llm_calls", 0) + 1
+        system, user = privacy.scrub_text(system), privacy.scrub_text(user)  # last net: emails / phones in free text
         role = getattr(self, "role", "code")
         links = self.chain_of(role)
         for _round in range(MAX_WAIT_ROUNDS + 1):
