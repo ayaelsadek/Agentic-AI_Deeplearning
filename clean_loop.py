@@ -56,6 +56,11 @@ TEMPLATES = {
                      "letters (أ/ا, ة/ه, ى/ي), never convert or split text like '5000-8000 /month' or '$ 913', "
                      "never fill or invent values.",
     "lost_column": "Never drop or rename a column (only strip the spaces around its name).",
+    "missed_total_row": "A row that says Total / الإجمالي and whose numbers are the sum of the rows above is not data: "
+                        "remove it (a product that is only NAMED Total stays).",
+    "missed_header_row": "When most column names are 'Unnamed: n', the real names are in one of the first rows: use that "
+                         "row as the column names and drop the title above it.",
+    "missed_empty_row": "Remove rows where every cell is empty.",
     "warning_kept": "Your cleaning changed values it should not (see the warning): change only trimmed spaces, "
                     "letter-case variants and exact copies of an id.",
     "cleaning_failed": "Return ONE ```python block that defines `clean` (a DataFrame) and `log` (a list of dicts), "
@@ -71,6 +76,9 @@ FIXED_CODE_HINTS = {  # what a proposal suggests for cleaning.py (hybrid) or CLE
                          "still says to drop every exact duplicate",
     "damaged_cells": "find which step changed the cells in the examples and narrow it",
     "lost_column": "no step may drop a column",
+    "missed_total_row": "cleaning.total_rows: this total word or layout was not recognised",
+    "missed_header_row": "cleaning.header_suggestion: this title layout was not recognised",
+    "missed_empty_row": "cleaning.empty_rows: a cell that looks empty was not counted as empty",
     "warning_kept": "the model's cleaning kept a warning after its last fix try",
     "cleaning_failed": "the cleaning step itself failed",
 }
