@@ -1484,6 +1484,40 @@ class DataAnalystAgent:
             raise ValueError("No data loaded.")
         return sales_pack.run_pack(self.df, sales_columns.confirm(mapping))
 
+    def sales_report(self, mapping: dict, lang: str = "Arabic", extras: list = None, path: str = "sales_report.html",
+                     shop: str = "", currency: str = "", write_summary: bool = True) -> dict:
+        """the sales pack as one HTML report (sales_report.py). The model writes only the summary, from the pack's
+        numbers; a summary number the pack does not hold gets one rewrite, then its line is dropped.
+        extras = the 2 or 3 questions the user reviewed: agent steps (only OK ones are used) or
+        {"question", "answer", "chart"} dicts. Returns {"path", "pack", "summary", "unbacked"}."""
+        import sales_report
+        code = "ar" if str(lang).lower().startswith("ar") else "en"
+        pack = self.sales_pack(mapping)
+        summary, bad = None, []
+        if write_summary:
+            system, user = sales_report.summary_prompt(pack, code, shop)
+            with self.using("explain"):
+                summary = self.generate(system, user, temperature=0.2)
+                bad = sales_report.check_summary(summary, pack)
+                if bad:
+                    summary = self.generate(system, user + f"\n\nYour draft used numbers that are not in the facts: {bad}. "
+                                            "Rewrite it with the facts' numbers only.\nDRAFT:\n" + summary, temperature=0)
+                    bad = sales_report.check_summary(summary, pack)
+                    if bad:
+                        summary = sales_report.drop_unbacked(summary, pack)
+        chosen = []
+        for e in (extras or [])[:3]:
+            if "status" in e and e["status"] != "OK":
+                continue
+            chosen.append({"question": e.get("question", ""),
+                           "answer": e.get("answer") or e.get("explanation") or str(e.get("result", ""))[:1500],
+                           "chart": e.get("chart")})
+        html = sales_report.render_report(pack, code, summary=summary, extras=chosen, shop=shop, currency=currency,
+                                          privacy_columns=self.privacy.get("columns"))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(html)
+        return {"path": path, "pack": pack, "summary": summary, "unbacked": bad}
+
     def _clean_data(self) -> dict:
         """
         بينضف الداتا مرة واحدة قبل التحليل: الموديل بيكتب كود التنظيف، الكود بيتنفذ، والنتيجة بتتراجع
