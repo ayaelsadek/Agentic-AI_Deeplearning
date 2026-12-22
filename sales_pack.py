@@ -78,6 +78,11 @@ def prepare(df: pd.DataFrame, mapping: dict) -> tuple:
     kind: ok / cancelled / returned / pending / adjustment. info says how each number was read."""
     m = {r: c for r, c in mapping.items() if c is not None and c in df.columns}
     info = {"mapping": m, "rows": int(len(df)), "notes": []}
+    totals = total_rows(df, m)
+    if totals.any():  # a "Total" line at the bottom of an export would double every sum
+        info["notes"].append(f"{int(totals.sum())} summary row(s) (Total / الإجمالي) left out: they would count "
+                             "the sales twice")
+        df = df[~totals]
     L = pd.DataFrame(index=df.index)
     L["order"] = df[m["order_id"]].astype(str).str.strip() if "order_id" in m else pd.Series(np.nan, index=df.index)
     L["date"] = to_dates(df[m["date"]]) if "date" in m else pd.NaT
@@ -145,6 +150,22 @@ def prepare(df: pd.DataFrame, mapping: dict) -> tuple:
             info["notes"].append(f"{miss:,} of {len(L):,} rows ({_pct(miss, len(L))}%) have no customer: "
                                  "customer metrics use the rest")
     return L, info
+
+
+TOTAL_WORDS = r"^(?:grand\s*)?(?:sub\s*)?totals?:?$|^sum$|^المجموع(?: الكلي)?:?$|^(?:ال)?[اإ]جمالي(?: العام| الكلي)?:?$|^الكل$"
+
+
+def total_rows(df: pd.DataFrame, m: dict) -> pd.Series:
+    """summary rows a spreadsheet export adds at the bottom: a cell says Total / الإجمالي and the order number
+    or the date is blank. Never a real order."""
+    text = df.select_dtypes(exclude="number")
+    if text.empty:
+        return pd.Series(False, index=df.index)
+    says = text.apply(lambda s: s.astype(str).str.strip().str.lower().str.contains(TOTAL_WORDS, regex=True)).any(axis=1)
+    keys = [m[r] for r in ("order_id", "date") if r in m]
+    blank = df[keys].isna().any(axis=1) | (df[keys].astype(str).apply(lambda s: s.str.strip()) == "").any(axis=1) \
+        if keys else pd.Series(True, index=df.index)
+    return says & blank
 
 
 def _is_order_total(order: pd.Series, total: pd.Series, has_order: bool, name: str = "") -> bool:

@@ -42,13 +42,15 @@ _NAME = r"name|اسم|الاسم"
 _NOT_PERSON = r"product|item|sku|store|shop|company|category|brand|variant|option|city|country|region|file|" \
               r"courier|shipping\s*company|carrier|payment|coupon|منتج|المنتج|صنف|الصنف|متجر|المتجر|فئة|الفئة|" \
               r"تصنيف|ماركة|مدينة|المدينة|دولة|الدولة|شركة|الشحن|الدفع|كوبون|خيار"
+_PLACE = r"city|town|district|region|area|province|state|country|zone|neighbou?rhood|مدين|المدينة|الحي|حي\b|منطق|المنطقة|محافظ|" \
+         r"دول|الدولة|بلد|مقاطع"
 RULES = [  # (kind, name pattern, values must look like)
     # English words need word edges: "hotel" is not "tel", "cancelled" is not "cell", "unzip" is not "zip"
     ("email", r"\be-?mail|البريد|بريد|ايميل|إيميل", None),
     ("phone", r"\bphone|\bmobile\b|\bwhats\s*app|\btel\b|\btelephone|\bcell\b|جوال|الجوال|هاتف|الهاتف|موبايل|"
               r"رقم التواصل|واتس", None),
-    ("address", r"\baddress|\bstreet\b|\bbuilding\b|\bapartment\b|\bzip\b|\bpostal\b|\bpost\s*code|العنوان|عنوان|"
-                r"الشارع|شارع|المبنى|الرمز البريدي|(?:^|\s)(?:ال)?حي(?:\s|$)", None),
+    # a street address points at one home; a city, district (الحي) or postal area does not, and analysis by place needs it
+    ("address", r"\baddress|\bstreet\b|\bbuilding\b|\bapartment\b|العنوان|عنوان|الشارع|شارع|المبنى|رقم المبنى", None),
     ("id_number", r"national\s*id|iqama|passport|id\s*number|الهوية|هوية|الإقامة|الاقامة|جواز|رقم الهوية|الرقم القومي", None),
     ("ip", r"\bip\b|ip\s*address|user\s*agent", None),
 ]
@@ -98,6 +100,8 @@ def personal_columns(df: pd.DataFrame) -> dict:
         s = df[c]
         kind, why = None, ""
         for k, pat, _ in RULES:
+            if k == "address" and re.search(_PLACE, name):
+                continue  # "City / district", "shipping city": an area, not a home
             if re.search(pat, name):
                 kind, why = k, f"column name '{c}'"
                 break

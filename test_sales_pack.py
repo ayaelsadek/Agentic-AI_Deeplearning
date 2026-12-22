@@ -61,7 +61,21 @@ def test_words_inside_other_words_are_not_personal():
     """eval_cleaning: a "hotel" column was read as a phone ("tel")"""
     d = pd.DataFrame({"hotel": ["H0", "H1"], "cancelled": [0, 1], "is_cancelled": ["yes", "no"], "unzip_time": [1, 2],
                       "التأمين الصحي": ["نعم", "لا"], "Shipping City": ["Cairo", "Giza"], "الحي": ["النخيل", "الملقا"]})
-    assert {c: v["kind"] for c, v in personal_columns(d).items()} == {"الحي": "address"}
+    assert personal_columns(d) == {}
+
+
+def test_places_are_not_addresses():
+    """held-out cleaning run: a "city / district" column was hidden as an address, which breaks every analysis by
+    place. A city, district, region or postal area stays; a street address is hidden."""
+    places = pd.DataFrame({"المدينة / الحي": [f"مدينة{i}/حي{i}" for i in range(30)],
+                           "الحي": [f"حي{i}" for i in range(30)], "City / District": [f"C{i}/D{i}" for i in range(30)],
+                           "Shipping Province": [f"P{i}" for i in range(30)], "zip": [f"{11000 + i}" for i in range(30)],
+                           "عنوان المدينة": [f"x{i}" for i in range(30)]})
+    assert personal_columns(places) == {}
+    homes = pd.DataFrame({"Shipping Address1": [f"{i} King Fahd Rd" for i in range(30)],
+                          "العنوان": [f"شارع {i}، مبنى {i}" for i in range(30)], "street": [f"St {i}" for i in range(30)]})
+    assert {c: v["kind"] for c, v in personal_columns(homes).items()} == {
+        "Shipping Address1": "address", "العنوان": "address", "street": "address"}
     telco = pd.DataFrame({"PhoneService": ["Yes", "No"] * 20, "Contract": ["Month-to-month"] * 40})
     assert personal_columns(telco) == {}  # the name says phone, the values say yes / no
 
@@ -229,6 +243,20 @@ def test_credit_notes_and_write_offs():
     assert top.loc["MUG", "revenue"] == 20.0 and "POSTAGE" not in top.index  # 20 + 10 - 10; fee left out
     c = get(p, "cancellations")
     assert c["credit"] == 1 and c["credit_value"] == 10.0 and c["adjustment"] == 1
+
+
+def test_total_row_at_the_bottom_is_left_out():
+    """an export with a "Total" line under the orders must not double revenue or rank "Total" as a product"""
+    for word in ("Total", "الإجمالي", "Grand Total:"):
+        d = pd.DataFrame({"order_id": [1, 2, 3, None], "date": ["2026-01-01", "2026-01-02", "2026-01-03", None],
+                          "product": ["a", "b", "a", word], "total": [10.0, 20.0, 30.0, 60.0]})
+        p = run_pack(d, confirm(match_columns(d)))
+        assert get(p, "revenue")["value"] == 60.0, word
+        assert word not in get(p, "top_products")["table"]["product"].tolist()
+        assert any("summary row" in n for n in p["notes"])
+    # a product really called "Total Care" on a normal order stays
+    d = pd.DataFrame({"order_id": [1, 2], "product": ["Total Care", "total"], "total": [5.0, 7.0]})
+    assert get(run_pack(d, {"order_id": "order_id", "product": "product", "line_total": "total"}), "revenue")["value"] == 12.0
 
 
 # ---------- the real datasets, against plain pandas ----------
