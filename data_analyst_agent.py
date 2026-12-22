@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 from groq import Groq, APIError, APITimeoutError, RateLimitError
 
 from contextlib import contextmanager
+import multi_table
 import privacy
 import sales_columns
 import sales_pack
@@ -1405,42 +1406,98 @@ class DataAnalystAgent:
             self.memory.add_secret(api_key)  # a key is never saved to memory, even by accident
 
     def load_data(self, source, file_type: str):
-        """تحميل البيانات من ملف"""
-        if isinstance(source, bytes):
-            self.data_source = "upload:" + hashlib.md5(source).hexdigest()
-        else:
-            self.data_source = str(source)
+        """تحميل البيانات من ملف. An Excel file with several sheets is combined (multi_table.combine)."""
+        name = "data" if isinstance(source, (bytes, bytearray)) else multi_table.file_name(source)
+        return self.load_files([(source, file_type, name)])
+
+    def load_files(self, files: list):
+        """one or more files: [(source, "csv" or "excel", name)]. One table (a CSV, or an Excel file with one sheet
+        of data) loads as before. Several tables (sheets and/or files) are combined by multi_table.combine: the
+        ones with the same columns are stacked, the others joined on a key column. self.tables keeps them, so
+        use_tables() can pick another way."""
         self.steps = []  # new data: earlier results belong to another dataset
+        self.tables, self.table_plan = {}, None
         try:
-            # accept a URL or a file path as well as raw bytes
-            if isinstance(source, bytes):
-                source = io.BytesIO(source)
-            elif isinstance(source, str) and "github.com" in source and "/blob/" in source:
-                # a github.com/.../blob/... link is an HTML page; the raw link is the actual file
-                source = source.replace("github.com", "raw.githubusercontent.com").replace("/blob/", "/")
-
-            if file_type == "csv":
-                self.df = pd.read_csv(source)
-            elif file_type == "excel":
-                self.df = pd.read_excel(source)
-            else:
-                raise ValueError("نوع الملف غير مدعوم. استخدم csv أو excel.")
-
-            # personal data is replaced BEFORE anything is built from the data: the model sees samples, the
-            # first rows, cleaning suggestions and result tables, so the real values must already be gone
-            hidden = ""
-            if self.hide_personal:
-                self.df, self.privacy = privacy.hide_personal(self.df)
-                if self.privacy["columns"]:
-                    hidden = "\n" + privacy.summary(self.privacy)
-            self.df_info = self.describe_df()
-            self.df_raw = self.df.copy()  # original data, kept for undo and before/after
-            self.cleaning = None
-            self.notes = self.find_data_issues()
-            return f"تم تحميل الداتا بنجاح ,عندنا {self.df.shape[0]} صف و {self.df.shape[1]} عمود" + hidden
-
+            ids, tables = [], {}
+            for source, file_type, name in files:
+                if isinstance(source, (bytes, bytearray)):
+                    ids.append("upload:" + hashlib.md5(source).hexdigest())
+                else:
+                    ids.append(str(source))
+                    if isinstance(source, str) and "github.com" in source and "/blob/" in source:
+                        # a github.com/.../blob/... link is an HTML page; the raw link is the actual file
+                        source = source.replace("github.com", "raw.githubusercontent.com").replace("/blob/", "/")
+                if file_type not in ("csv", "excel"):
+                    raise ValueError("نوع الملف غير مدعوم. استخدم csv أو excel.")
+                read = multi_table.read_tables(source, file_type, name)
+                for sheet, d in read.items():
+                    # one file: its sheets by sheet name; several files: by file name (+ sheet when it has several)
+                    label = name if len(read) == 1 else sheet if len(files) == 1 else f"{name} / {sheet}"
+                    while label in tables:
+                        label += "'"
+                    tables[label] = d
+            self.data_source = ids[0] if len(ids) == 1 else "files:" + "|".join(ids)
+            self.tables = tables
+            if len(tables) == 1:
+                return self._set_data(next(iter(tables.values())))
+            return self.use_tables("auto")
         except Exception as e:
+            self.df = None  # the earlier data is gone too, so no answer can come from the wrong file
             return f"خطأ في تحميل الداتا: {str(e)}"
+
+    def use_tables(self, how: str = "auto", left: str = None, right: str = None, left_key=None, right_key=None):
+        """how the tables of the last load become the one table the agent works on:
+        "auto" = multi_table.combine (stack same columns, join the rest on a found key); "only" = the table `left`
+        alone; "join" = `left` joined with `right` on left_key = right_key (the user's pick). Earlier answers
+        and cleaning are dropped, like a new load."""
+        tables = getattr(self, "tables", None) or {}
+        if not tables:
+            raise ValueError("No tables loaded.")
+        if how == "auto":
+            plan = multi_table.combine(tables)
+        elif how == "only":
+            plan = multi_table.only({n: multi_table.tidy(d)[0] for n, d in tables.items()}, left)
+        elif how == "join":
+            l, r = multi_table.tidy(tables[left])[0], multi_table.tidy(tables[right])[0]
+            if left_key is None or right_key is None:
+                keys = multi_table.find_keys(l, r)
+                if not keys:
+                    raise ValueError(f"No column of '{right}' matches a column of '{left}'. Pick the key columns.")
+                left_key, right_key = keys[0]["left"], keys[0]["right"]
+            j = multi_table.join(l, r, left_key, right_key, right_name=right)
+            plan = {"df": j["df"], "log": [f"main table: '{left}'"] + j["log"], "stacked": [], "main": left,
+                    "joins": [{"table": right, "left": left_key, "right": right_key, "matched": j["matched"],
+                               "unmatched": j["unmatched"]}],
+                    "left_out": [n for n in tables if n not in (left, right)]}
+        else:
+            raise ValueError(f"unknown way to combine tables: {how}")
+        if plan["df"] is None:
+            raise ValueError("None of the sheets has data.")
+        self.steps = []
+        self.table_plan = {k: v for k, v in plan.items() if k not in ("df", "tables")} | {"how": how}
+        return self._set_data(plan["df"])
+
+    def table_names(self) -> list:
+        return list(getattr(self, "tables", None) or {})
+
+    def _set_data(self, df: pd.DataFrame) -> str:
+        self.df = df.reset_index(drop=True)
+        # personal data is replaced BEFORE anything is built from the data: the model sees samples, the
+        # first rows, cleaning suggestions and result tables, so the real values must already be gone
+        hidden = ""
+        if self.hide_personal:
+            self.df, self.privacy = privacy.hide_personal(self.df)
+            if self.privacy["columns"]:
+                hidden = "\n" + privacy.summary(self.privacy)
+        self.df_info = self.describe_df()
+        self.df_raw = self.df.copy()  # original data, kept for undo and before/after
+        self.cleaning = None
+        self.notes = self.find_data_issues()
+        plan = getattr(self, "table_plan", None)
+        combined = ""
+        if plan:
+            combined = "\n" + "\n".join(f"- {x}" for x in plan["log"])
+        return f"تم تحميل الداتا بنجاح ,عندنا {self.df.shape[0]} صف و {self.df.shape[1]} عمود" + combined + hidden
 
     def describe_df(self, df: pd.DataFrame = None) -> str:
         """حفظ معلومات DataFrame اللي الموديل بيشوفها"""
@@ -1851,7 +1908,9 @@ class DataAnalystAgent:
         except Exception:  # a check never stops the data from loading
             self.odd_values, self.odd_seen = {}, {}
         self._odd_key = None  # the model check runs again for this data
-        return issues + data_check_notes(self.data_check, target) + odd_value_notes(self.odd_values)
+        plan = getattr(self, "table_plan", None)  # several sheets/files: where the rows and columns came from
+        return (multi_table.notes_for_model(plan) if plan else []) + issues + \
+            data_check_notes(self.data_check, target) + odd_value_notes(self.odd_values)
 
     @staticmethod
     def no_dates_note(df) -> list:
