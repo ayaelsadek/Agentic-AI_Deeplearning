@@ -340,3 +340,11 @@ try:
     DATASETS.update(_TRAIN)
 except ImportError:
     pass
+
+# the unseen-data sets (golden_unseen.py): "unseen": True, so eval.py logs their first full run in SCORE_LOG.md
+# and the learning loops skip them until then
+try:
+    from golden_unseen import UNSEEN as _UNSEEN
+    DATASETS.update(_UNSEEN)
+except ImportError:
+    pass
