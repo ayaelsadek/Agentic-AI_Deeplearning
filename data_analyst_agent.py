@@ -36,7 +36,7 @@ load_dotenv()
 
 # the agent, answer_checks.py and helpers.py change together: an old copy of one of them silently turns
 # checks off (demo run 2 on 2026-11-16: the bar chart and wording checks never fired). Say so loudly.
-CHECKS_VERSION = "2026-12-22.3"
+CHECKS_VERSION = "2026-12-22.4"
 SHORT_WAIT = 10        # a Groq per-minute limit with a longer wait: skip the model, the next one answers now
 MAX_SHORT_WAIT = 120   # every model busy for at most this long: wait for the first one instead of stopping
 MAX_WAIT_ROUNDS = 2
@@ -1692,10 +1692,16 @@ class DataAnalystAgent:
                 continue  # digits that are an ID (zip, phone, customer number): never "convert to numbers"
             # numbers stored as text, also with $ , %
             as_num = pd.to_numeric(stripped.str.replace(r"[$,%\s]", "", regex=True), errors="coerce")
+            comma = role == "measure" and sys.modules["helpers"].decimal_comma(stripped)
+            if comma:  # "0,90 €": the comma is the decimal point (bakery bk01-bk09)
+                as_num = sys.modules["helpers"].to_number(stripped)
             if role == "measure" and len(text) and as_num.notna().mean() > 0.9:
                 bad = int(as_num.isna().sum())
-                issues.append(f"'{col}' holds numbers stored as text ({bad} values cannot be converted). "
-                              f"Convert with to_number(d['{col}']) (it reads $ , % and 1,000), then handle the NaN.")
+                issues.append(f"'{col}' holds numbers stored as text ({bad} values cannot be converted)"
+                              + (", written with a DECIMAL COMMA (e.g. '" + str(stripped.iloc[0]) + "')" if comma else "")
+                              + f". Convert with to_number(d['{col}']) (it reads $ , %, 1,000"
+                              + (" and the decimal comma; never replace the comma by hand" if comma else "")
+                              + "), then handle the NaN.")
                 continue
             # dates stored as text (must contain digits, so month names like 'December' are not dates)
             if role == "date" and stripped.str.contains(r"\d").mean() > 0.9:
@@ -2239,11 +2245,11 @@ class DataAnalystAgent:
 
     def _try_chain(self, role: str, links: list, system: str, user: str, temperature: float):
         """one pass over the chain: (text or None, what failed, only limits failed?)"""
-        tried, quota_only = [], True
+        tried, quota_only, gone = [], True, 0
         for link in links:
             if not self.link_ready(link):
                 continue
-            if len(tried) >= self.max_tries_per_call:  # a bad day: stop instead of trying model after model
+            if len(tried) - gone >= self.max_tries_per_call:  # a missing model does not use up the tries  # a bad day: stop instead of trying model after model
                 tried.append(f"stopped after {len(tried)} models")
                 break  # quota_only stays: if every model was only busy, generate() may still wait for the first
             try:
@@ -2252,10 +2258,10 @@ class DataAnalystAgent:
                 self.exhausted[link] = time.time() + e.seconds
                 tried.append(f"{link}: {e}")
                 continue
-            except ModelUnavailable as e:
-                self.unavailable.add(link)
-                tried.append(f"{link}: {e}")
-                quota_only = False
+            except ModelUnavailable as e:  # gone for this session (skipped from now on): it never cancels a short
+                self.unavailable.add(link)  # wait for a model that is only at its limit (bakery bk07: a 404 on
+                tried.append(f"{link}: {e}")  # OpenRouter stopped a 16 s wait for Groq)
+                gone += 1
                 continue
             except LinkFailed as e:
                 tried.append(f"{link}: {e}")

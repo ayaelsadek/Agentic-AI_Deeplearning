@@ -51,7 +51,7 @@ __all__ = ["count_by", "looks_like_list", "is_missing", "parse_check", "has_item
            "compare_two", "pareto", "top_correlations", "over_time", "growth", "cohort_retention", "bar_chart",
            "line_chart", "scatter_chart", "hist_chart", "forecast"]
 
-VERSION = "2026-12-22.3"
+VERSION = "2026-12-22.4"
 _SMALL = {"cutoff": None}  # this data's small-group cutoff, set by the sandbox before the model's code runs
 
 
@@ -406,6 +406,7 @@ _RANGE = re.compile(r"\d\s*(?:-|–|—|to|إلى|الى)\s*\d", re.IGNORECASE)
 def to_number(s: pd.Series, range: str = "mid") -> pd.Series:
     """numbers written as text -> float, NaN where there is no clear number.
     - "10,000" is ten thousand (thousands separators are removed before reading digits)
+    - a decimal comma is read when the COLUMN writes it so: "0,90 €" -> 0.9, "1.234,50" -> 1234.5
     - Arabic-Indic digits work: "٢٥٠" -> 250
     - currency and units are ignored: "₹ 8,000 /month" -> 8000, "3 Months" -> 3, "42%" -> 42
     - a range gives its midpoint ("10,000 - 15,000" -> 12500); range="low" or "high" for an end
@@ -423,8 +424,22 @@ def to_number(s: pd.Series, range: str = "mid") -> pd.Series:
     return out
 
 
+def decimal_comma(t: pd.Series) -> bool:
+    """the column writes the comma as the DECIMAL point ("0,90 €", "1.234,50", "12,5%"), decided from the whole
+    column, never one value: "1,200" alone is ambiguous. True when most values with a comma have 1-2 digits after
+    it (or the "1.234,50" form) and none uses the "1,234.50" form."""
+    v = t.dropna().astype(str)
+    v = v[v.str.contains(r"\d,\d", regex=True)]
+    if v.empty or v.str.contains(r"\d,\d{3}\.\d", regex=True).any():
+        return False
+    euro = v.str.contains(r"\d,\d{1,2}(?!\d)|\d\.\d{3},\d", regex=True)
+    return bool(euro.mean() >= 0.5)
+
+
 def _to_number(s: pd.Series, range: str = "mid") -> pd.Series:
     t = _text(s).fillna("")
+    if decimal_comma(t[t != ""]):  # "1.234,50 €" -> "1234.50"
+        t = t.str.replace(r"(?<=\d)\.(?=\d{3}(?!\d))", "", regex=True).str.replace(r"(?<=\d),(?=\d)", ".", regex=True)
     t = t.str.replace(r"(?<=\d),(?=\d{3}(?!\d))", "", regex=True)
 
     def one(x: str) -> float:

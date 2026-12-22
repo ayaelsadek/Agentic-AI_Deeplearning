@@ -16,7 +16,7 @@ import re
 
 import pandas as pd
 
-VERSION = "2026-12-22.3"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
+VERSION = "2026-12-22.4"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
 
 CHART_LINE = re.compile(r"^تم حفظ الرسم في .*$", re.MULTILINE)  # the app's own "chart saved" line
 
@@ -660,6 +660,15 @@ def helper_hints(code: str, df: pd.DataFrame) -> list:
         return []
     from helpers import is_missing, to_number
     hints = []
+    # bakery bk09: parse_check(...)["converted"] (a COUNT of rows) was used as the price of every row
+    held = set(re.findall(r"(\w+)\s*=\s*parse_check\(", code))
+    used = re.search(r"parse_check\([^\n]*\)\s*\[", code) or any(
+        re.search(rf"(?<![\w\"'\[]){re.escape(v)}\s*\[\s*['\"](?:rows|converted|missing|lost|min|median|max)", code)
+        for v in held)
+    if used:
+        hints.append("parse_check(...) returns COUNTS about a conversion (rows, converted, lost), only for "
+                     "result['parsed_check']; never take a number out of it as data. Use the converted column itself, "
+                     "e.g. d['price'] = to_number(d['price_text']).")
     text_cols = [c for c in df.select_dtypes(exclude=["number", "datetime"]).columns
                  if re.search(r"['\"]" + re.escape(str(c)) + r"['\"]", code)]
     if "is_missing(" not in code and _PLACEHOLDER_LITERAL.search(code):
@@ -797,11 +806,17 @@ def empty_column_hints(struct) -> list:
     return []
 
 
+_CHANGE_KEY = re.compile(r"chang|growth|grow|diff|delta|increase|decrease|decline|drop|rise|yoy|mom|wow|qoq|"
+                         r"lift|uplift|variation|vs|versus|over_prev|compared|تغير|نمو|زيادة|انخفاض|فرق", re.IGNORECASE)
+
+
 def check_impossible_percent(answer: dict) -> list:
-    """a percentage or rate above 100 or below 0"""
+    """a share or rate above 100 or below 0 (a CHANGE in percent may be either: growth -12%, +150%)"""
     bad = []
     for key, val in re.findall(r"['\"]([^'\"]*(?:%|pct|percent|_rate)[^'\"]*)['\"]\s*:\s*(-?\d+(?:\.\d+)?)",
                                _result_text(answer), re.IGNORECASE):
+        if _CHANGE_KEY.search(key):
+            continue  # a change can be negative (a decline) or above 100 (more than doubled)
         if float(val) > 100.0001 or float(val) < 0:
             bad.append(f"{key}={val}")
     return [f"impossible_percent: {', '.join(bad[:3])}"] if bad else []
@@ -1614,7 +1629,7 @@ def zero_match_hints(warnings_list) -> list:
     values) and MixedUnits (amounts in 2+ currencies turned into one number column)."""
     out = []
     for w in warnings_list or []:
-        m = re.search(r"(ZeroMatch|LossyParse|MixedUnits): (.*)", str(w), re.DOTALL)
+        m = re.search(r"(ZeroMatch|LossyParse|MixedUnits|ConstantColumn): (.*)", str(w), re.DOTALL)
         if m and m.group(1) == "ZeroMatch":
             out.append(m.group(2).strip() + " A filter that matches nothing makes every share 0: use the value as the "
                        "data writes it")

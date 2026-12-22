@@ -57,6 +57,38 @@ WRITE_METHODS = {"savefig", "to_csv", "to_excel", "to_parquet", "to_json", "to_h
 
 PRINTED_MAX = 2000  # characters of print() output kept for the next try
 
+
+def _constant_columns(scope: dict, df) -> None:
+    """ConstantColumn: a column the code MADE from a data column (its name contains the data column's name, e.g.
+    unit_price_num from unit_price) that holds ONE value on every row while the data column has many (bakery bk09:
+    parse_check(...)["converted"], a count, became the price of every row: revenue 47.6 billion). Never fails."""
+    import warnings
+    try:
+        import pandas as pd
+        names = {str(c): c for c in df.columns}
+        seen = set()
+        for v in list(scope.values()):
+            if not isinstance(v, pd.DataFrame) or len(v) < 20 or id(v) in seen:
+                continue
+            seen.add(id(v))
+            for c in v.columns:
+                if c in df.columns or not pd.api.types.is_numeric_dtype(v[c]):
+                    continue
+                src = max((n for n in names if len(n) >= 3 and n.lower() in str(c).lower()), key=len, default=None)
+                if src is None:
+                    continue
+                col = v[c].dropna()
+                raw = df[names[src]].dropna()
+                if len(col) >= 20 and col.nunique() == 1 and raw.astype(str).nunique() > 1:
+                    one = col.iloc[0].item() if hasattr(col.iloc[0], "item") else col.iloc[0]
+                    warnings.warn(f"ConstantColumn: `{c}` (made from `{src}`) is {one!r} on every row, but "
+                                  f"`{src}` has {raw.astype(str).nunique():,} different values. A count or a single "
+                                  f"number (such as parse_check(...)['converted']) was used as the column: convert "
+                                  f"the column itself, e.g. d['{c}'] = to_number(d['{src}']).")
+                    return
+    except Exception:
+        pass  # a check must never break the analysis
+
 def check_code(code: str) -> list:
     """list of problems in plain words; [] means the code may run"""
     try:
@@ -565,6 +597,8 @@ def _child(work: str) -> None:
         warnings.simplefilter("always")
         try:
             exec(compile(code, "<analysis>", "exec"), scope)
+            if mode != "clean":
+                _constant_columns(scope, df)
             if mode == "clean":
                 _export_clean(scope, work, report, to_plain)
             result = scope.get("result") if mode != "clean" else None
@@ -592,7 +626,7 @@ def _child(work: str) -> None:
     text = printed.getvalue()
     report["printed"] = text if len(text) <= PRINTED_MAX else text[:PRINTED_MAX] + f"\n... ({len(text):,} characters in all)"
     def ours(w):  # the helpers' checks (ZeroMatch, LossyParse, MixedUnits): never pushed out by other warnings
-        return str(w.message).startswith(("ZeroMatch", "LossyParse", "MixedUnits"))
+        return str(w.message).startswith(("ZeroMatch", "LossyParse", "MixedUnits", "ConstantColumn"))
     zero = [w for w in caught if ours(w)]
     rest = [w for w in caught if not ours(w)]
     report["warnings"] = [f"{w.category.__name__}: {w.message}" for w in (zero[:4] + rest)][:10]
