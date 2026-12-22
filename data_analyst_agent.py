@@ -2199,6 +2199,7 @@ class DataAnalystAgent:
     def start_question(self) -> None:
         self.lesson_events, self.lessons_shown = [], []
         self.code_lessons = []  # the lessons shown to this question's first code prompt (reused by every retry)
+        self.clean_lessons = []  # the same for the cleaning code
 
     def lesson_event(self, kind: str, reason_key: str, reason: str, approach: str = "", fix: str = None) -> None:
         if self.lessons is not None:
@@ -2213,15 +2214,15 @@ class DataAnalystAgent:
         except Exception:
             return ""
         self.lessons_shown += [les["id"] for les in found]
-        if step == "code" and question != CLEAN_QUESTION:
-            self.code_lessons = list(found)
+        if step == "code":
+            setattr(self, "clean_lessons" if question == CLEAN_QUESTION else "code_lessons", list(found))
         return self.lessons.prompt_text(found, step)
 
-    def retry_lessons(self) -> str:
+    def retry_lessons(self, clean: bool = False) -> str:
         """the SAME lessons the first code prompt of this question showed, for every retry prompt: a retry that
         fixes one thing must not undo a learned rule the first try followed (learning loop: the retry went
         back to the look-alike column). Not matched again, so the rules stay the same within one question."""
-        found = getattr(self, "code_lessons", None) or []
+        found = getattr(self, "clean_lessons" if clean else "code_lessons", None) or []
         if self.lessons is None or not found:
             return ""
         try:
@@ -2551,11 +2552,12 @@ other values are, plural, e.g. cities>"}}]}}
                               for i, t in enumerate(tries + [{"error": error}], 1))
             system = (CLEAN_PROMPT.format(schema=schema, notes=self.notes_text())
                       + REWRITE_PROMPT.format(tries=past).replace("answers the question", "cleans the data"))
-            return system + self.lesson_text(CLEAN_QUESTION, "code"), 3
+            return system + self.retry_lessons(clean=True), 3  # the same lessons as the first try, not matched again
         text = error_tail(error)
         if rung == 2:
             text += "\n\nSAME ERROR AGAIN. Targeted hint: " + error_hint(error, prepared)
-        return RETRY_PROMPT.format(schema=schema, notes=self.notes_text(), code=code, error=text), rung
+        return (RETRY_PROMPT.format(schema=schema, notes=self.notes_text(), code=code, error=text)
+                + self.retry_lessons(clean=True)), rung
 
     def fix_prompt(self, question: str, code: str, error: str, tries: list):
         """the next rung of the error ladder for this failed run. tries = earlier failed runs of this

@@ -1960,6 +1960,14 @@ def test_retry_prompts_keep_the_learned_rules():
     assert Book.calls == 1                                          # reused, never matched again
     a.start_question()
     assert a.retry_lessons() == ""                                  # a new question starts empty
+    # the cleaning code: its own lessons, reused by every cleaning retry
+    a.start_question()
+    a.lesson_text(daa.CLEAN_QUESTION, "code")
+    calls = Book.calls
+    for tries in ([], [{"rung": 2, "error": "KeyError: 'x'"}] * 2):
+        system, rung = a.clean_fix_prompt(a.df, "x = 1", "KeyError: 'x'", tries)
+        assert "these STILL APPLY" in system and "price_usd" in system, rung
+    assert Book.calls == calls and a.code_lessons == []             # not matched again; question lessons untouched
 
 
 if __name__ == "__main__":
