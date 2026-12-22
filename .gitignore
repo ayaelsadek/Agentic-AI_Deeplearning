@@ -3,3 +3,13 @@
 analysis_session.json
 chart_*.png
 .env
+
+# local data and run outputs (not for git)
+data/
+eval_results/
+proposals/
+learned_rules.json
+dev_lessons.json
+__pycache__/
+*.zip
+data/unseen/

@@ -1,5 +1,13 @@
-groq
-matplotlib
-openpyxl
 pandas
+numpy
+matplotlib
+scikit-learn
+xgboost
+shap
+groq
 python-dotenv
+openpyxl
+streamlit
+markdown
+langgraph
+chromadb
