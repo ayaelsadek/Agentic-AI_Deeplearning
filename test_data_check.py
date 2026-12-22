@@ -2019,6 +2019,28 @@ def test_scorecard_counts_retries_that_repeated_the_mistake():
     assert ev.retry_summary([{"id": "a"}]) == []
 
 
+def test_items_not_rows_when_a_row_holds_several():
+    """cp05 / cp06: 'share of Chicken Bowls' counts bowls (sum of quantity), not rows; a note at load and one hint
+    after a run that ignored the quantity. No note without rows of 2+, and no hint for orders or revenue"""
+    import data_analyst_agent as daa
+    from answer_checks import quantity_info, units_hints
+    d = pd.DataFrame({"order_id": [1, 1, 2, 3, 4, 5] * 10, "quantity": [1, 2, 1, 1, 3, 1] * 10,
+                      "item_name": ["Chicken Bowl", "Chips", "Chicken Bowl", "Chips", "Chicken Bowl", "Soda"] * 10})
+    a = daa.DataAnalystAgent(api_key="test-no-calls", language="English")
+    a.df = d
+    notes = "\n".join(a.find_data_issues())
+    assert "'quantity' is the number of items on a row: 20 rows hold 2 or more (90 items on 60 rows)" in notes, notes
+    q = "What share of Chicken Bowls come with guacamole?"
+    rows_code = 'b = d[d["item_name"] == "Chicken Bowl"]\nresult = {"n": len(b)}'
+    assert units_hints(q, rows_code, a.qty_info) and "d['quantity'].sum()" in units_hints(q, rows_code, a.qty_info)[0]
+    assert units_hints(q, rows_code.replace("len(b)", 'b["quantity"].sum()'), a.qty_info) == []
+    for other in ("How many orders include a Chicken Bowl?", "Total revenue of Chicken Bowls?", "Top 5 items?"):
+        assert units_hints(other, rows_code, a.qty_info) == [], other
+    assert quantity_info(d.assign(quantity=1)) == {} and quantity_info(d.assign(quantity=d["quantity"] + 0.5)) == {}
+    a.run_hints = None                                            # advice only: never a second retry or a gate
+    assert daa._same_problems(units_hints(q, rows_code, a.qty_info), units_hints(q, rows_code, a.qty_info)) == []
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

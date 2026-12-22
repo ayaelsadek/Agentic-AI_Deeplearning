@@ -36,7 +36,7 @@ load_dotenv()
 
 # the agent, answer_checks.py and helpers.py change together: an old copy of one of them silently turns
 # checks off (demo run 2 on 2026-11-16: the bar chart and wording checks never fired). Say so loudly.
-CHECKS_VERSION = "2026-12-22.2"
+CHECKS_VERSION = "2026-12-22.3"
 SHORT_WAIT = 10        # a Groq per-minute limit with a longer wait: skip the model, the next one answers now
 MAX_SHORT_WAIT = 120   # every model busy for at most this long: wait for the first one instead of stopping
 MAX_WAIT_ROUNDS = 2
@@ -1057,7 +1057,8 @@ def _problem_key(hint: str) -> str:
 
 # hints that can stay true after a right fix (the data itself has unreadable values or 2 currencies, and the code
 # already used the right tool and counted them): sent back once, never retried again or gated
-_ADVICE_ONLY = re.compile(r"^(?:to_dates|to_number) on `|writes amounts in \d+ currencies|^the conversion could not read")
+_ADVICE_ONLY = re.compile(r"^(?:to_dates|to_number) on `|writes amounts in \d+ currencies|^the conversion could not read|"
+                          r"one row can hold several items")
 
 
 def _same_problems(before: list, after: list) -> list:
@@ -1767,6 +1768,13 @@ class DataAnalystAgent:
             self.price_info = None
         if self.price_info:
             issues.append(price_note(self.price_info))
+        from answer_checks import quantity_info, quantity_note  # one row can hold several items (cp05 / cp06)
+        try:
+            self.qty_info = quantity_info(df)
+        except Exception:
+            self.qty_info = {}
+        if self.qty_info:
+            issues.append(quantity_note(self.qty_info))
 
         dups = int(df.duplicated().sum())
         if dups:
@@ -2767,9 +2775,10 @@ other values are, plural, e.g. cities>"}}]}}
         """the fixed checks on code that ran: (every hint, the hints about the RESULT itself: warnings of the run
         such as ZeroMatch / LossyParse / MixedUnits, all-zero or empty tables, lost conversions)"""
         from answer_checks import helper_hints, result_hints
-        from answer_checks import odd_value_hints, zero_match_hints, price_hints
+        from answer_checks import odd_value_hints, zero_match_hints, price_hints, units_hints
         hard = result_hints(output, code, self.last_struct) + zero_match_hints(getattr(self, "last_warnings", []))
         hints = (helper_hints(code, self.df) + hard + price_hints(code, getattr(self, "price_info", None))
+                 + units_hints(question, code, getattr(self, "qty_info", None))
                  + question_hints(question, code, self.last_struct)
                  + odd_value_hints(question, self.last_struct, getattr(self, "odd_values", None),
                                    getattr(self, "odd_seen", None), code))

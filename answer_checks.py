@@ -16,7 +16,7 @@ import re
 
 import pandas as pd
 
-VERSION = "2026-12-22.2"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
+VERSION = "2026-12-22.3"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
 
 CHART_LINE = re.compile(r"^تم حفظ الرسم في .*$", re.MULTILINE)  # the app's own "chart saved" line
 
@@ -2156,3 +2156,51 @@ def column_roles(d: pd.DataFrame, rows: int = 5000) -> dict:
                     r.update(role="category", why="text values", sure=True)
         out[col] = r
     return out
+
+
+# ================== items vs rows (Chipotle cp05 / cp06) ==================
+# One row can hold several items (quantity 2 = two bowls): "how many bowls" or "share of bowls with guacamole"
+# counts ITEMS, the sum of the quantity, not rows (cp05: 282 of 726 rows = 38.84%, really 294 of 761 bowls =
+# 38.63%; cp06: 134 rows, really 159 cans). A data note at load, and one hint after a run that ignored it.
+_QTY_COL = re.compile(r"quantit|(^|_|\s)qty($|_|\s)|^qty|^units?$|_units?$|pieces|pcs", re.IGNORECASE)
+_ITEM_COUNT_Q = re.compile(r"how many|number of|\bcount\b|share|percent|%|proportion|fraction|ratio|كم|عدد|نسبة",
+                           re.IGNORECASE)
+_NOT_ITEMS_Q = re.compile(r"\b(orders?|customers?|invoices?|transactions?|rows?|lines?|records?|baskets?|visits?|"
+                          r"revenue|sales|spend|spent|money|amount|price|cost|value)\b|طلب|عميل|فاتور|إيراد|مبيعات",
+                          re.IGNORECASE)
+
+
+def quantity_info(d: pd.DataFrame) -> dict:
+    """the quantity column when some rows hold 2+ items: {"col", "multi_rows", "rows", "items"}; {} otherwise"""
+    for c in d.columns:
+        s = d[c]
+        if not _QTY_COL.search(str(c)) or not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+            continue
+        v = s.dropna()
+        if v.empty or not (v == v.round()).all():
+            continue  # a weight or a price, not a count of items
+        multi = int((v > 1).sum())
+        if multi >= max(1, 0.01 * len(v)):
+            pos = v[v > 0]
+            return {"col": str(c), "multi_rows": multi, "rows": int((v > 0).sum()), "items": int(pos.sum())}
+    return {}
+
+
+def quantity_note(info: dict) -> str:
+    c = info["col"]
+    return (f"'{c}' is the number of items on a row: {info['multi_rows']:,} rows hold 2 or more ({info['items']:,} items "
+            f"on {info['rows']:,} rows). 'How many <item>' or a share of items counts ITEMS = d['{c}'].sum() (share = "
+            f"items with X / all items of that kind), not rows; counting rows counts order lines. Say which one the "
+            f"answer counts.")
+
+
+def units_hints(question: str, code: str, info: dict) -> list:
+    """after the run: an item count or share whose code never used the quantity column (it counted rows)"""
+    if not info or not _ITEM_COUNT_Q.search(question or "") or _NOT_ITEMS_Q.search(question or ""):
+        return []
+    c = info["col"]
+    if re.search(rf"""['"]{re.escape(c)}['"]|\.{re.escape(c)}\b""", code or ""):
+        return []  # the code uses the quantity (or says why not)
+    return [f"`{c}`: one row can hold several items ({info['multi_rows']:,} rows hold 2 or more). The code counted rows; "
+            f"a count or share of items uses d['{c}'].sum() (share = items with X / all items of that kind). If rows "
+            f"(order lines) are really meant, use d['{c}'] anyway to show both numbers, and say which one answers."]
