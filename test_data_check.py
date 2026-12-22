@@ -1924,6 +1924,44 @@ def test_printed_output_goes_to_the_next_try_when_result_is_empty():
     assert err is None and "hi" not in out
 
 
+def test_retry_prompts_keep_the_learned_rules():
+    """learning loop: the first code prompt showed a learned rule; every retry (error ladder, helper check, reviewer)
+    shows the SAME rule again, not matched again; with no lessons the retry prompt is unchanged"""
+    import data_analyst_agent as daa
+    from dev_lessons import LessonBook
+    rule = {"id": "r1", "rule": True, "reason": "use `price_usd`, not the look-alike `price`"}
+
+    class Book:
+        calls = 0
+
+        def matching(self, question, columns, step):
+            Book.calls += 1
+            return [rule]
+        prompt_text = staticmethod(LessonBook.prompt_text)
+    a = daa.DataAnalystAgent(api_key="test-no-calls", language="English")
+    a.df = pd.DataFrame({"price": [1, 2], "price_usd": [3, 4]})
+    a.df_info, a.notes = a.describe_df(), []
+    plain, _ = a.fix_prompt("q", "x = 1", "KeyError: 'prices'", [])
+    assert "Lessons from earlier runs" not in plain                 # no lessons: as before
+    a.lessons = Book()
+    a.start_question()
+    first = a.lesson_text("Average price?", "code")
+    assert "price_usd" in first and Book.calls == 1
+    for tries in ([], [{"rung": 1, "error": "KeyError: 'prices'"}], [{"rung": 2, "error": "KeyError: 'prices'"}] * 2):
+        system, rung = a.fix_prompt("Average price?", "x = 1", "KeyError: 'prices'", tries)
+        assert "these STILL APPLY" in system and "price_usd" in system, rung
+    seen = []
+    a.generate = lambda system, user, temperature=0.3: seen.append(system) or "```python\nresult = 1\n```"
+    a.execute_code = lambda c: ("result = 1", "1", None)
+    a.run_hints = lambda q, c, o: (["`n` is 0 in every row: x"], [])
+    a.value_hints = []
+    a.helper_check("Average price?", "x = 1", "1", 0)
+    assert seen and all("these STILL APPLY" in x and "price_usd" in x for x in seen)
+    assert Book.calls == 1                                          # reused, never matched again
+    a.start_question()
+    assert a.retry_lessons() == ""                                  # a new question starts empty
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

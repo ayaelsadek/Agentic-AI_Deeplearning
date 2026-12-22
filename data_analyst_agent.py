@@ -33,7 +33,7 @@ load_dotenv()
 
 # the agent, answer_checks.py and helpers.py change together: an old copy of one of them silently turns
 # checks off (demo run 2 on 2026-11-16: the bar chart and wording checks never fired). Say so loudly.
-CHECKS_VERSION = "2026-12-13.3"
+CHECKS_VERSION = "2026-12-22.1"
 SHORT_WAIT = 10        # a Groq per-minute limit with a longer wait: skip the model, the next one answers now
 MAX_SHORT_WAIT = 120   # every model busy for at most this long: wait for the first one instead of stopping
 MAX_WAIT_ROUNDS = 2
@@ -2198,6 +2198,7 @@ class DataAnalystAgent:
 
     def start_question(self) -> None:
         self.lesson_events, self.lessons_shown = [], []
+        self.code_lessons = []  # the lessons shown to this question's first code prompt (reused by every retry)
 
     def lesson_event(self, kind: str, reason_key: str, reason: str, approach: str = "", fix: str = None) -> None:
         if self.lessons is not None:
@@ -2212,7 +2213,23 @@ class DataAnalystAgent:
         except Exception:
             return ""
         self.lessons_shown += [les["id"] for les in found]
+        if step == "code" and question != CLEAN_QUESTION:
+            self.code_lessons = list(found)
         return self.lessons.prompt_text(found, step)
+
+    def retry_lessons(self) -> str:
+        """the SAME lessons the first code prompt of this question showed, for every retry prompt: a retry that
+        fixes one thing must not undo a learned rule the first try followed (learning loop: the retry went
+        back to the look-alike column). Not matched again, so the rules stay the same within one question."""
+        found = getattr(self, "code_lessons", None) or []
+        if self.lessons is None or not found:
+            return ""
+        try:
+            text = self.lessons.prompt_text(found, "code")
+        except Exception:
+            return ""
+        return re.sub(r"^\n## Lessons from earlier runs[^\n]*", "\n## Lessons from earlier runs: these STILL APPLY to "
+                      "this fix (fix the problem above without breaking them)", text, count=1)
 
     def lesson_note(self, lesson: dict) -> str:
         """the optional model note: why this approach failed for this question, one sentence, no numbers"""
@@ -2549,11 +2566,12 @@ other values are, plural, e.g. cities>"}}]}}
                               for i, t in enumerate(tries + [{"error": error}], 1))
             system = CODE_PROMPT.format(schema=self.df_info, notes=self.notes_text(),
                                         previous=self.previous_text()) + REWRITE_PROMPT.format(tries=past)
-            return system, 3
+            return system + self.retry_lessons(), 3
         text = error_tail(error)
         if rung == 2:
             text += "\n\nSAME ERROR AGAIN. Targeted hint: " + error_hint(error, self.df)
-        return RETRY_PROMPT.format(schema=self.df_info, notes=self.notes_text(), code=code, error=text), rung
+        return (RETRY_PROMPT.format(schema=self.df_info, notes=self.notes_text(), code=code, error=text)
+                + self.retry_lessons()), rung
 
     def log_failure(self, question: str, tries: list, final_code, final_error) -> None:
         """one JSON line per question that hit an error: each failed try (rung, error type and message,
@@ -2598,7 +2616,7 @@ other values are, plural, e.g. cities>"}}]}}
         chart, struct = self.last_chart, self.last_struct
         system = RETRY_PROMPT.format(schema=self.df_info, notes=self.notes_text(), code=code,
                                      error="HelperHint: the code ran, but the answer is probably wrong:\n- "
-                                           + "\n- ".join(hints))
+                                           + "\n- ".join(hints)) + self.retry_lessons()
         code2, output2, error2 = self.execute_code(self.generate(system, question, temperature=0.1))
         for h in hints:
             self.lesson_event("check", re.sub(r"\d+", "#", h)[:80], "a fixed check sent the result back: " + h,
@@ -2615,7 +2633,8 @@ other values are, plural, e.g. cities>"}}]}}
         chart2, struct2 = self.last_chart, self.last_struct
         system = RETRY_PROMPT.format(schema=self.df_info, notes=self.notes_text(), code=code2,
                                      error="HelperHint: the code ran, but the answer is probably still wrong. The last "
-                                           "fix did not solve these, so do not repeat its approach:\n- " + "\n- ".join(again))
+                                           "fix did not solve these, so do not repeat its approach:\n- " + "\n- ".join(again)
+                                     ) + self.retry_lessons()
         with self.another_model("code"):
             code3, output3, error3 = self.execute_code(self.generate(system, question, temperature=0.1))
         if not (code3 and not error3):
@@ -2680,7 +2699,7 @@ other values are, plural, e.g. cities>"}}]}}
         why = v["reason"] + (f"\n- Fix: {v['fix_hint']}" if v["fix_hint"] else "")
         system = RETRY_PROMPT.format(schema=self.df_info, notes=self.notes_text(), code=code,
                                      error="SelfCheck: the code ran, but a reviewer says the result probably "
-                                           "does not answer the question correctly:\n- " + why)
+                                           "does not answer the question correctly:\n- " + why) + self.retry_lessons()
         code2, output2, error2 = self.execute_code(self.generate(system, question, temperature=0.1))
         v2 = self.run_self_check(question, code2, output2) if code2 and not error2 else None
         better = v2 is not None and _RANK[v2["confidence"]] > _RANK[v["confidence"]]
@@ -2695,7 +2714,7 @@ other values are, plural, e.g. cities>"}}]}}
             system = RETRY_PROMPT.format(schema=self.df_info, notes=self.notes_text(), code=code,
                                          error="SelfCheck: the code ran, but a reviewer says the result probably does "
                                                "not answer the question correctly; an earlier fix did not solve it, so "
-                                               "do not repeat its approach:\n- " + why2)
+                                               "do not repeat its approach:\n- " + why2) + self.retry_lessons()
             with self.another_model("code"):
                 code3, output3, error3 = self.execute_code(self.generate(system, question, temperature=0.1))
             v3 = self.run_self_check(question, code3, output3) if code3 and not error3 else None
