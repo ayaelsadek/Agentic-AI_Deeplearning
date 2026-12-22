@@ -15,7 +15,10 @@
 #   python eval.py --dataset internshala --file data\internshala_dataset.csv
 #   python eval.py --dataset netflix --ids nf01 nf05   only some questions
 #   python eval.py --dataset hard                      Arabic hotel reviews (downloaded on first use)
-#   python eval.py --dataset hotels --clean            clean the data first (+ cleaning checks)
+#   python eval.py --dataset hotels --clean            clean the data first (+ cleaning checks). The answer keys
+#                                                      stay on the raw file; a miss that matches the cleaned table
+#                                                      is marked "caused by cleaning". Cleaning itself is scored
+#                                                      by eval_cleaning.py
 #   python eval.py --dataset telco --judge             add the LLM wording judge (1 extra call each)
 #   python eval.py --resume eval_results\telco_20261115-0412.json    finish a run stopped by the daily limit
 #   python eval.py --rescore eval_results\telco_20261115-0412.json   re-grade saved answers, no Groq calls
@@ -81,6 +84,29 @@ def compute_key(helpers: str, q: dict, df: pd.DataFrame) -> dict:
     key = scope.get("result", {})
     return {k: (v if isinstance(v, (tuple, list)) else (round(float(v), 4) if not isinstance(v, str) else v))
             for k, v in key.items()}
+
+
+def safe_key(helpers: str, q: dict, df: pd.DataFrame):
+    """the answer key on another table (the agent's cleaned one), or None when the reference snippet
+    cannot run there (for example a column that cleaning converted)"""
+    try:
+        return compute_key(helpers, q, df)
+    except Exception:
+        return None
+
+
+def cleaning_cause(q: dict, r: dict, rows_note: str = "") -> None:
+    """--clean only. The grade always uses the key from the raw file (the true answer). When the answer
+    misses it but matches the key computed on the agent's cleaned table, the miss came from cleaning
+    (rows dropped, values changed), not from the analysis: say so in the row and count it apart."""
+    r.pop("cleaning_caused", None)
+    kc = r.get("key_cleaned")
+    if not kc or kc == r.get("key") or r.get("grade") not in ("wrong", "close"):
+        return
+    g, _ = grade(q, kc, r)
+    if g == "exact" or (g == "close" and r["grade"] == "wrong"):
+        r["cleaning_caused"] = True
+        r["detail"] += f" · right for the cleaned table: cleaning changed this answer{rows_note}"
 
 
 def key_text(key: dict) -> str:
@@ -233,7 +259,12 @@ def scorecard(name: str, rows: list, meta: dict) -> str:
     if meta.get("cleaning"):
         c = meta["cleaning"]
         lines += [f"Cleaning: {c.get('status')}, rows {c.get('rows_before')} -> {c.get('rows_after')}"
-                  + ("; problems: " + "; ".join(c["checks"]) if c.get("checks") else "; no problems found"), ""]
+                  + ("; problems: " + "; ".join(c["checks"]) if c.get("checks") else "; no problems found")
+                  + ("; kept with a warning after the last fix try: " + "; ".join(c["warnings"]) if c.get("warnings") else ""), ""]
+        caused = [r["id"] for r in rows if r.get("cleaning_caused")]
+        if caused:
+            lines += [f"Misses caused by cleaning (the answer matches the cleaned table, not the raw data): "
+                      f"{len(caused)} ({', '.join(caused)}). Check the cleaning, not the analysis.", ""]
     if flags:
         lines += ["Rule flags: " + ", ".join(f"{k} x{v}" for k, v in sorted(flags.items())), ""]
     lines += self_check_summary(rows, meta)
@@ -297,6 +328,7 @@ def run_dataset(name: str, args, previous: dict = None):
                 r = old[q["id"]]
                 r["key"] = keys[q["id"]]
                 r["grade"], r["detail"] = grade(q, r["key"], r)
+                cleaning_cause(q, r)
                 r["checks"] = all_checks(r, raw)
                 rows.append(r)
         out = args.rescore
@@ -328,6 +360,9 @@ def run_dataset(name: str, args, previous: dict = None):
                 agent.finish_lessons(CLEAN_QUESTION, {"status": c["status"], "code": c.get("code")})
             meta["cleaning"] = {"status": c["status"], "rows_before": c.get("rows_before"),
                                 "rows_after": c.get("rows_after"), "error": c.get("error"),
+                                # status OK can still hide a loss or case change kept after the last fix try
+                                "warnings": [str(x.get("action"))[9:] for x in c.get("log") or []
+                                             if str(x.get("action", "")).startswith("WARNING: ")],
                                 "checks": cleaning_checks(raw, agent.df, c.get("code") or "") if c["status"] == "OK" else []}
             print(f"[{name}] cleaning {c['status']}: {meta['cleaning']}")
             if c["status"] != "OK":
@@ -337,6 +372,11 @@ def run_dataset(name: str, args, previous: dict = None):
                 return None
         elif args.clean:  # resumed run: clean again so the remaining answers use the same kind of data
             agent.clean_data()
+        # --clean: the keys stay on the raw file (the true answers); a second key on the agent's cleaned
+        # table only says whether a miss came from cleaning (see cleaning_cause)
+        cleaned = bool(args.clean and getattr(agent, "cleaning", None))
+        keys_cleaned = {q["id"]: safe_key(spec["helpers"], q, agent.df) for q in questions} if cleaned else {}
+        rows_note = f" (rows {len(raw)} -> {len(agent.df)})" if cleaned and len(agent.df) != len(raw) else ""
         out = args.resume or os.path.join(args.out, f"{name}_{datetime.now().strftime('%Y%m%d-%H%M')}.json")
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
         print(f"[{name}] {len(questions)} questions, about {2 * len(questions)}-{4 * len(questions)} Groq calls"
@@ -354,6 +394,9 @@ def run_dataset(name: str, args, previous: dict = None):
                                               "self_check_calls", "self_check_s", "models", "comparisons")},
                  "seconds": round(time.time() - t0, 1)}
             r["grade"], r["detail"] = grade(q, r["key"], r)
+            if keys_cleaned:
+                r["key_cleaned"] = keys_cleaned.get(q["id"])
+                cleaning_cause(q, r, rows_note)
             r["checks"] = all_checks(r, raw)
             if agent.lessons is not None:
                 from dev_lessons import is_held_out
@@ -521,6 +564,38 @@ def selftest(args) -> int:
     expect("case_changed" in cflags, "flags case changes in cleaning ('MS-Excel' -> 'Ms-Excel')")
     expect("invented_dates" in cflags, "flags relative times turned into dates in cleaning")
     expect(cc(raw, raw.copy()) == [], "unchanged data gets no cleaning flags")
+
+    # --clean keys: raw key is the truth; a match on the cleaned table only names cleaning as the cause
+    dup = pd.DataFrame({"order_id": [1, 1, 2], "item_price": [2.5, 2.5, 4.0]})
+    qd = {"id": "t_dup", "q": "Total revenue?", "ref": "result = {'total': df['item_price'].sum()}"}
+    rd = {"id": "t_dup", "q": qd["q"], "type": "analysis", "status": "OK", "result": "{'total': 6.5}", "explanation": ""}
+    rd["key"], rd["key_cleaned"] = compute_key("", qd, dup), safe_key("", qd, dup.drop_duplicates())
+    rd["grade"], rd["detail"] = grade(qd, rd["key"], rd)
+    cleaning_cause(qd, rd, " (rows 3 -> 2)")
+    expect(rd["grade"] == "wrong" and rd.get("cleaning_caused") and "cleaning changed" in rd["detail"],
+           "--clean: a miss that matches the cleaned table is graded wrong and blamed on cleaning")
+    ok = dict(rd, result="{'total': 9.0}", detail="")
+    ok["grade"], ok["detail"] = grade(qd, ok["key"], ok)
+    cleaning_cause(qd, ok)
+    expect(ok["grade"] == "exact" and not ok.get("cleaning_caused"), "--clean: a right answer is not blamed on cleaning")
+    expect(safe_key("", {"ref": "result = {'x': df['nope'].sum()}"}, dup) is None,
+           "--clean: a reference that cannot run on the cleaned table gives no second key")
+    card = scorecard("t", [rd], {"cleaning": {"status": "OK", "rows_before": 3, "rows_after": 2, "checks": [],
+                                              "warnings": ["Letter case changed"]}})
+    expect("Misses caused by cleaning" in card and "kept with a warning" in card,
+           "scorecard lists misses caused by cleaning and warnings kept after the last fix try")
+
+    print("\n   the cleaning eval (test_eval_cleaning.py)")
+    try:
+        import test_eval_cleaning
+        for tname in [k for k in dir(test_eval_cleaning) if k.startswith("test_")]:
+            try:
+                getattr(test_eval_cleaning, tname)()
+                expect(True, tname)
+            except Exception as e:
+                expect(False, f"{tname}: {type(e).__name__}: {e}")
+    except ImportError as e:
+        print(f"  skip: {type(e).__name__}: {e}")
 
     print("\n1b) Arabic checks")
     ar_raw = pd.DataFrame({"Hotel": ["أجنحة سنام الفندقية", "فندق إيلاف", "فندق إيلاف"], "Price": ["٢٥٠", "300", "٤٠٠"]})
