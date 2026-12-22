@@ -73,7 +73,8 @@ def build_graph(agent):
 
     def fix_code(s: State):  # one rung of the error ladder (agent.fix_prompt)
         system, rung = agent.fix_prompt(s["question"], s["code"], s["error"], s["tries"])
-        return {"response": agent.generate(system, s["question"], temperature=0.1),
+        # the same code as the failed one goes to the next model at once (agent.retry_response, no extra run)
+        return {"response": agent.retry_response("error", system, s["question"], s["code"]),
                 "attempts": s["attempts"] + 1,
                 "tries": s["tries"] + [{"rung": rung, "error": s["error"], "code": s["code"]}]}
 

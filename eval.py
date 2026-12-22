@@ -231,6 +231,17 @@ def lessons_summary(rows: list, meta: dict) -> list:
             f"After: {meta.get('lessons_after', '-')}.", ""]
 
 
+def retry_summary(rows: list) -> list:
+    """retries that returned the code they were meant to fix (agent.retry_response): a repeat goes to the next
+    model; "(next model)" means that one repeated it too"""
+    tried = sum((r.get("retries") or {}).get("retries", 0) for r in rows)
+    if not tried:
+        return []
+    rep = [(r["id"], w) for r in rows for w in (r.get("retries") or {}).get("repeats", [])]
+    return [f"Retries that repeated the mistake (same code): {len(rep)} of {tried} retries"
+            + (" (" + ", ".join(f"{i} {w}" for i, w in rep) + ")" if rep else ""), ""]
+
+
 def models_summary(rows: list) -> list:
     """which models wrote the code and the answers: a fallback model can explain a score change"""
     lines = []
@@ -268,6 +279,7 @@ def scorecard(name: str, rows: list, meta: dict) -> str:
     if flags:
         lines += ["Rule flags: " + ", ".join(f"{k} x{v}" for k, v in sorted(flags.items())), ""]
     lines += self_check_summary(rows, meta)
+    lines += retry_summary(rows)
     lines += models_summary(rows)
     lines += lessons_summary(rows, meta)
     judged = [r["judge"] for r in rows if r.get("judge") and "error" not in r["judge"]]
@@ -391,7 +403,7 @@ def run_dataset(name: str, args, previous: dict = None):
             r = {"id": q["id"], "q": q["q"], "kind": q.get("kind", "value"), "key": keys[q["id"]],
                  **{k: answer.get(k) for k in ("type", "status", "attempts", "code", "result", "explanation", "chart",
                                               "wording", "llm_calls", "waited_s", "confidence",
-                                              "self_check_calls", "self_check_s", "models", "comparisons")},
+                                              "self_check_calls", "self_check_s", "models", "comparisons", "retries")},
                  "seconds": round(time.time() - t0, 1)}
             r["grade"], r["detail"] = grade(q, r["key"], r)
             if keys_cleaned:

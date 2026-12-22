@@ -16,7 +16,7 @@ import re
 
 import pandas as pd
 
-VERSION = "2026-12-22.1"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
+VERSION = "2026-12-22.2"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
 
 CHART_LINE = re.compile(r"^تم حفظ الرسم في .*$", re.MULTILINE)  # the app's own "chart saved" line
 

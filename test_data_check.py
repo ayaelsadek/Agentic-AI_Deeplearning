@@ -1004,7 +1004,7 @@ def test_anonymous_error_log_holds_nothing_from_the_data_or_the_question():
     import io, json
     import anon_log
     lines = []
-    a, _ = _cleaning_agent(["```python\nresult = d['Mumbai pay'].median()\n```"] * 4)
+    a, _ = _cleaning_agent(["```python\nresult = d['Mumbai pay'].median()\n```"] * 8)  # a repeat of the same code asks the next model too
     a.anon_errors = lambda *args: lines.append(anon_log.log(*args, stream=io.StringIO()))
     q = "Plot the secret salary of Ahmed in Delhi as a chart"
     r = a.ask(q)
@@ -1968,6 +1968,55 @@ def test_retry_prompts_keep_the_learned_rules():
         system, rung = a.clean_fix_prompt(a.df, "x = 1", "KeyError: 'x'", tries)
         assert "these STILL APPLY" in system and "price_usd" in system, rung
     assert Book.calls == calls and a.code_lessons == []             # not matched again; question lessons untouched
+
+
+def test_a_retry_that_returns_the_same_code_goes_to_the_next_model():
+    """cp05 / hm04: the retry returned the code it was meant to fix. Compared directly (no model call): the next
+    model tries at once, the repeat is counted, and unchanged code is never reviewed again as an 'improvement'"""
+    import data_analyst_agent as daa
+    old = 'd = df.copy()\nresult = d["x"].sum()  # total\n'
+    assert daa.same_code(old, '# a comment\nd = df.copy()\n\nresult = d["x"].sum()\n')
+    assert not daa.same_code(old, 'd = df.copy()\nresult = d["x"].mean()\n') and not daa.same_code(None, old)
+    a = daa.DataAnalystAgent(api_key="test-no-calls", language="English")
+    a.df = pd.DataFrame({"x": [1, 2, 3]})
+    a.df_info, a.notes, a.value_hints = a.describe_df(), [], []
+    a.chains["code"] = ["groq:m1", "groq:m2"]
+    a.start_question()
+    a.repeat_problem, a.retry_stats = [], {"retries": 0, "repeats": []}
+    used = []
+
+    def gen(system, user, temperature=0.3):
+        first = a.chain_of("code")[0]
+        used.append(first)
+        a.last_link = {"code": first}
+        return f"```python\n{old}```" if first == "groq:m1" else '```python\nresult = d["x"].mean()\n```'
+    a.generate = gen
+    a.execute_code = lambda resp: (daa.extract_code(resp), "2", None)
+    a.run_hints = lambda q, c, o: (["`x` is 0 in every row: x"], []) if c == old else ([], [])
+    code, out, att = a.helper_check("q", old, "6", 0)
+    assert used == ["groq:m1", "groq:m2"] and "mean" in code and att == 1, (used, code)
+    assert a.retry_stats == {"retries": 1, "repeats": ["check"]}
+
+    # the reviewer path: both models return the same code -> no second review, the first answer and verdict stay
+    a.start_question()
+    a.retry_stats, used[:] = {"retries": 0, "repeats": []}, []
+    a.generate = lambda system, user, temperature=0.3: (used.append(1), f"```python\n{old}```")[1]
+    reviews = []
+    a.self_check = True
+    a.run_self_check = lambda q, c, o: reviews.append(c) or {"confidence": "low", "issues": ["off_question"],
+                                                            "reason": "wrong column", "fix_hint": "use y"}
+    code, out, att, v = a.confidence_check("q", old, "6", 0)
+    assert code == old and v["confidence"] == "low" and len(reviews) == 1, (len(reviews), v)
+    assert a.retry_stats["repeats"][:2] == ["reviewer", "reviewer (next model)"]
+
+
+def test_scorecard_counts_retries_that_repeated_the_mistake():
+    import eval as ev
+    rows = [{"id": "cp05", "retries": {"retries": 2, "repeats": ["reviewer"]}}, {"id": "cp01", "retries": {"retries": 1}},
+            {"id": "cp02"}]
+    line = ev.retry_summary(rows)[0]
+    assert line == "Retries that repeated the mistake (same code): 1 of 3 retries (cp05 reviewer)", line
+    assert ev.retry_summary([{"id": "a"}]) == []
 
 
 if __name__ == "__main__":
