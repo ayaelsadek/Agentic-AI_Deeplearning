@@ -14,8 +14,11 @@ from data_analyst_agent import _empty, error_hint, error_signature, failure_mess
 DF = pd.DataFrame({"Contract": ["Month-to-month", "Two year", "Month-to-month", "One year"] * 5,
                    "TotalCharges": ["29.85", "1889.5", " ", "108.15"] * 5, "Churn": ["Yes", "No", "No", "Yes"] * 5})
 KEYERR = "```python\nd = df.copy()\nresult = d['Contrat'].value_counts().to_dict()\n```"
+# the same error from DIFFERENT code (an identical retry goes to the next model at once: agent.retry_response)
+KEYERRS = [KEYERR] + [f"```python\nd{i} = df.copy()\nresult = d{i}['Contrat'].value_counts().to_dict()\n```" for i in range(2, 5)]
 TYPEERR = "```python\nd = df.copy()\nresult = {'mean': d['TotalCharges'].mean()}\n```"
 EMPTY = "```python\nd = df.copy()\nx = d[d['Contract'] == 'Monthly']\nresult = x['Churn'].value_counts().to_dict()\n```"
+EMPTY2 = "```python\nd = df.copy()\ny = d[d['Contract'] == 'Monthly']\nresult = y['Churn'].value_counts().to_dict()\n```"
 GOOD = "```python\nd = df.copy()\nresult = count_by(d, 'Contract')\n```"
 
 
@@ -57,7 +60,7 @@ def test_error_hints_by_type():
 def test_ladder_climbs_on_the_same_error_and_stops_honestly():
     """KeyError three times: rung 1 (error + traceback), rung 2 (+ the real column names), rung 3
     (rewrite from scratch), then an honest failure with a narrower question and no invented number"""
-    a = _agent([KEYERR, KEYERR, KEYERR, KEYERR])
+    a = _agent(KEYERRS)
     r = a.ask("How many customers per Contrat?")
     assert r["status"] == "FAILED" and r["attempts"] == 4
     p1, p2, p3 = a.prompts[1:4]
@@ -85,11 +88,20 @@ def test_new_error_is_progress_and_stays_on_the_rung():
 
 
 def test_empty_result_is_an_error_with_the_data_shown():
-    a = _agent([EMPTY, EMPTY, GOOD, "Month-to-month has 10 of 20 customers."])
+    a = _agent([EMPTY, EMPTY2, GOOD, "Month-to-month has 10 of 20 customers."])
     r = a.ask("Churn for monthly contracts?")
     assert r["status"] == "OK"
     assert "EmptyResult" in a.prompts[1]
     assert "SAME ERROR AGAIN" in a.prompts[2] and "First rows" in a.prompts[2]
+
+
+def test_identical_retry_goes_to_the_next_model():
+    """the fix returned the failed code unchanged: compared before it runs, the next model is asked at once with
+    "you returned the SAME code", and the repeat is counted for the scorecard"""
+    a = _agent([KEYERR, KEYERR, GOOD, "Month-to-month has 10 of 20 customers."])
+    r = a.ask("How many customers per contract?")
+    assert r["status"] == "OK" and "Your last answer returned the SAME code" in a.prompts[2]
+    assert r["retries"] == {"retries": 1, "repeats": ["error"]}
 
 
 def test_no_error_no_log():
@@ -103,7 +115,7 @@ def test_graph_uses_the_same_ladder():
         from agent_graph import ask_graph, build_graph
     except ImportError as e:
         raise ImportError(f"langgraph missing: {e}")
-    a = _agent([KEYERR, KEYERR, KEYERR, KEYERR])
+    a = _agent(KEYERRS)
     r = ask_graph(a, build_graph(a), "How many customers per Contrat?")
     assert r["status"] == "FAILED" and r["path"].count("fix_code") == 3
     assert "SAME ERROR AGAIN" in a.prompts[2] and "Earlier attempts failed" in a.prompts[3]
@@ -119,7 +131,7 @@ def test_failure_message_arabic():
 def test_failures_become_golden_drafts():
     import importlib.util
     from eval import failures_to_golden
-    a = _agent([KEYERR, KEYERR, KEYERR, KEYERR])
+    a = _agent(KEYERRS)
     a.ask("How many customers per Contrat?")
     b = _agent([KEYERR, GOOD, "ok"])
     b.failure_log = a.failure_log

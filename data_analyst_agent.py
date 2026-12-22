@@ -33,7 +33,7 @@ load_dotenv()
 
 # the agent, answer_checks.py and helpers.py change together: an old copy of one of them silently turns
 # checks off (demo run 2 on 2026-11-16: the bar chart and wording checks never fired). Say so loudly.
-CHECKS_VERSION = "2026-12-22.1"
+CHECKS_VERSION = "2026-12-22.2"
 SHORT_WAIT = 10        # a Groq per-minute limit with a longer wait: skip the model, the next one answers now
 MAX_SHORT_WAIT = 120   # every model busy for at most this long: wait for the first one instead of stopping
 MAX_WAIT_ROUNDS = 2
@@ -1027,6 +1027,23 @@ def unreliable(verdict) -> bool:
     "0% work from home" was published with only a warning on top)"""
     v = verdict or {}
     return v.get("confidence") == "low" and v.get("answers_question") is False
+
+
+def _code_key(code: str) -> str:
+    """the code without comments, blank lines and formatting (its syntax tree), to see if a retry changed anything"""
+    try:
+        return ast.dump(ast.parse(code or ""))
+    except SyntaxError:
+        return re.sub(r"#[^\n]*|\s+", "", code or "")
+
+
+def same_code(old: str, new: str) -> bool:
+    """the retry returned the code it was meant to fix (only comments or spacing changed)"""
+    return bool(old and new) and _code_key(old) == _code_key(new)
+
+
+SAME_CODE_NOTE = ("\n\n## Your last answer returned the SAME code\nIt has the problem named above. Change the part "
+                  "that causes it; do not return this code again.")
 
 
 def _problem_key(hint: str) -> str:
@@ -2414,6 +2431,7 @@ class DataAnalystAgent:
         self.llm_calls, self.waited_s, self.check_calls, self.check_s, t0 = 0, 0, 0, 0, time.time()
         self.models_used, self.last_rule_groups = {}, None
         self.repeat_problem = []  # a problem a check still found after the retry with another model (gates the answer)
+        self.retry_stats = {"retries": 0, "repeats": []}  # retries, and those that returned the code unchanged
         self.start_question()
         self.check_column_roles()  # once per data, only if a column is unsure: an ID or an amount? (cached)
         self.check_odd_values()  # once per data: values of another kind (one small cached model call)
@@ -2426,6 +2444,7 @@ class DataAnalystAgent:
                     if changes and "answer" in changes:
                         answer = changes["answer"]
             answer["models"] = dict(self.models_used)  # which model wrote the code, the answer, the review
+            answer["retries"] = dict(getattr(self, "retry_stats", None) or {"retries": 0, "repeats": []})
             # where the time went: model calls (code, fixes, explain, wording rewrite) and rate-limit waits
             answer.update({"llm_calls": self.llm_calls, "waited_s": round(self.waited_s, 1),
                            "seconds": round(time.time() - t0, 1), "path": path,
@@ -2656,7 +2675,7 @@ other values are, plural, e.g. cities>"}}]}}
         system = RETRY_PROMPT.format(schema=self.df_info, notes=self.notes_text(), code=code,
                                      error="HelperHint: the code ran, but the answer is probably wrong:\n- "
                                            + "\n- ".join(hints)) + self.retry_lessons()
-        code2, output2, error2 = self.execute_code(self.generate(system, question, temperature=0.1))
+        code2, output2, error2 = self.execute_code(self.retry_response("check", system, question, code))
         for h in hints:
             self.lesson_event("check", re.sub(r"\d+", "#", h)[:80], "a fixed check sent the result back: " + h,
                               code, code2 if code2 and not error2 else None)
@@ -2666,7 +2685,7 @@ other values are, plural, e.g. cities>"}}]}}
         # the same check on the retry: a problem that comes back gets ONE more try by the next model
         hints2, hard2 = self.run_hints(question, code2, output2)
         again = _same_problems(hints, hints2)
-        if not again or attempts + 2 > self.max_fix_attempts:
+        if not again or attempts + 2 > self.max_fix_attempts or same_code(code, code2):  # both models already repeated it
             self._note_repeat(again, hard2)
             return code2, output2, attempts + 1
         chart2, struct2 = self.last_chart, self.last_struct
@@ -2674,8 +2693,7 @@ other values are, plural, e.g. cities>"}}]}}
                                      error="HelperHint: the code ran, but the answer is probably still wrong. The last "
                                            "fix did not solve these, so do not repeat its approach:\n- " + "\n- ".join(again)
                                      ) + self.retry_lessons()
-        with self.another_model("code"):
-            code3, output3, error3 = self.execute_code(self.generate(system, question, temperature=0.1))
+        code3, output3, error3 = self.execute_code(self.retry_response("check again", system, question, code2, other=True))
         if not (code3 and not error3):
             self.last_chart, self.last_struct = chart2, struct2
             self._note_repeat(again, hard2)
@@ -2683,6 +2701,34 @@ other values are, plural, e.g. cities>"}}]}}
         hints3, hard3 = self.run_hints(question, code3, output3)
         self._note_repeat(_same_problems(hints, hints3), hard3)
         return code3, output3, attempts + 2
+
+    def retry_response(self, where: str, system: str, question: str, old_code: str, other: bool = False) -> str:
+        """the model's retry for `old_code`. Its code is compared with the old code first (no model call): if it is
+        the same (only comments or spacing changed), the NEXT model of the chain tries once instead, and the repeat
+        is counted (answer["retries"], the eval scorecard). other=True: this try already goes to the next model."""
+        stats = getattr(self, "retry_stats", None)
+        if not isinstance(stats, dict):
+            stats = self.retry_stats = {"retries": 0, "repeats": []}
+
+        def ask(prompt):
+            if other:
+                with self.another_model("code"):
+                    return self.generate(prompt, question, temperature=0.1)
+            return self.generate(prompt, question, temperature=0.1)
+
+        def unchanged(resp):
+            new = extract_code(resp or "")
+            return new is not None and same_code(old_code, self.check_values(new)[0] if self.df is not None else new)
+        stats["retries"] += 1
+        resp = ask(system)
+        if not unchanged(resp):
+            return resp
+        stats["repeats"].append(where)
+        with self.another_model("code"):
+            resp2 = self.generate(system + SAME_CODE_NOTE, question, temperature=0.1)
+        if unchanged(resp2):
+            stats["repeats"].append(where + " (next model)")
+        return resp2
 
     def run_hints(self, question: str, code: str, output: str):
         """the fixed checks on code that ran: (every hint, the hints about the RESULT itself: warnings of the run
@@ -2739,8 +2785,9 @@ other values are, plural, e.g. cities>"}}]}}
         system = RETRY_PROMPT.format(schema=self.df_info, notes=self.notes_text(), code=code,
                                      error="SelfCheck: the code ran, but a reviewer says the result probably "
                                            "does not answer the question correctly:\n- " + why) + self.retry_lessons()
-        code2, output2, error2 = self.execute_code(self.generate(system, question, temperature=0.1))
-        v2 = self.run_self_check(question, code2, output2) if code2 and not error2 else None
+        code2, output2, error2 = self.execute_code(self.retry_response("reviewer", system, question, code))
+        # the same code again is never an improvement, whatever a second review says (no review is asked)
+        v2 = self.run_self_check(question, code2, output2) if code2 and not error2 and not same_code(code, code2) else None
         better = v2 is not None and _RANK[v2["confidence"]] > _RANK[v["confidence"]]
         for i in [i for i in v.get("issues", []) if i in ISSUES] or ["off_question"]:
             self.lesson_event("self_check", i, f"the reviewer scored the result low: {ISSUES[i][1]}.",
@@ -2754,9 +2801,10 @@ other values are, plural, e.g. cities>"}}]}}
                                          error="SelfCheck: the code ran, but a reviewer says the result probably does "
                                                "not answer the question correctly; an earlier fix did not solve it, so "
                                                "do not repeat its approach:\n- " + why2) + self.retry_lessons()
-            with self.another_model("code"):
-                code3, output3, error3 = self.execute_code(self.generate(system, question, temperature=0.1))
-            v3 = self.run_self_check(question, code3, output3) if code3 and not error3 else None
+            code3, output3, error3 = self.execute_code(self.retry_response("reviewer again", system, question, code,
+                                                                           other=True))
+            v3 = (self.run_self_check(question, code3, output3)
+                  if code3 and not error3 and not same_code(code, code3) and not same_code(code2, code3) else None)
             if v3 is not None and v3["confidence"] in ("high", "medium"):  # a reviewer that failed ("unknown") is no proof
                 return code3, output3, attempts + 2, {**v3, "retried": True}
             self.last_chart, self.last_struct = chart2, struct2
