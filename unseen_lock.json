@@ -1,0 +1,33 @@
+{
+  "note": "Hashes of the unseen sets, written before their first run. Do not edit by hand.",
+  "sets": {
+    "unseen_bakery": {
+      "month": "2026-12",
+      "field": "shop sales (French bakery)",
+      "file": "https://raw.githubusercontent.com/Shimanga/Exploratory-Sales-Data-Analysis/60f3bece7d424f1c2ed8a8ea993fb1c15ac44736/Bakery%20sales%20raw.csv",
+      "rows": 234005,
+      "data_sha256": "a2ae1c0e23052653c75797121f299e60060df70634c6ae4b5f191994440428e2",
+      "pandas": "3.0.5",
+      "questions": 11,
+      "questions_sha256": "d4a6a43d29ccc17d2faa20753fc503d2686317afd997634fb37f2f922666c7dc",
+      "keys_sha256": "7d6eab1aa9d55fdba47dc50319daaa3ba7ef2fd9f7e7e472ce33525fbf34f868",
+      "cleaning_case": "unseen_bakery_clean",
+      "cleaning_sha256": "19f239572cba3208f5102279d2b86ab45f394abdffcf45706f784e663c57a951",
+      "locked": "2026-12-22 03:34"
+    },
+    "unseen_saudi_sales": {
+      "month": "2026-12",
+      "field": "real estate (Saudi MOJ deals, Arabic)",
+      "file": "https://raw.githubusercontent.com/civillizard/Saudi-Real-Estate-Data/2f64845de541659ef58d64c062c4a761e2e00640/moj/sales/MOJ-Sales-2024-Q1.csv",
+      "rows": 59099,
+      "data_sha256": "9a75ed611f68abef249cdab9c48bcb6a8f82e90225385e16976fe6a6854f18e0",
+      "pandas": "3.0.5",
+      "questions": 12,
+      "questions_sha256": "97c895f584866c953d7abdc821aacd7792bf51e7dbf83909d80c52ca250b9090",
+      "keys_sha256": "05f842295916ef8c9f3f33323f3495bdc5bb1138f859d3dac59f096e0f5f54e2",
+      "cleaning_case": "unseen_saudi_clean",
+      "cleaning_sha256": "4d5a412b31836ee901722f2d7ad0a4557d7c7e8fa66f08849dc5682a147c306c",
+      "locked": "2026-12-22 03:34"
+    }
+  }
+}
