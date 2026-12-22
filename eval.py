@@ -902,7 +902,8 @@ def main():
         args.ids = args.ids or previous.get("meta", {}).get("ids")
     if not args.dataset:
         p.error("pick --dataset (or use --selftest, --resume, --rescore)")
-    names = list(DATASETS) if args.dataset == "all" else [args.dataset]
+    # "all" never includes unseen sets: their first run is the counted one and must be asked for by name
+    names = [n for n, sp in DATASETS.items() if not sp.get("unseen")] if args.dataset == "all" else [args.dataset]
     if args.file and len(names) > 1:
         p.error("--file works with one --dataset at a time")
     for name in names:

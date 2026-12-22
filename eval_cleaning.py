@@ -22,6 +22,7 @@
 #   python eval_cleaning.py                            the agent's default (hybrid) cleaning: no model calls
 #   python eval_cleaning.py --cleaner model            the model writes the cleaning code (1-3 calls per case)
 #   python eval_cleaning.py --cases telco_inject chipotle_repeats
+#   python eval_cleaning.py --held-out                 also the held-out cases (skipped unless named or with this)
 #   python eval_cleaning.py --compare eval_results\cleaning_model_A.json eval_results\cleaning_hybrid_B.json
 #   python eval_cleaning.py --data-dir ..\datasets     where Telco-Customer-Churn.csv, chipotle_orders.csv and
 #                                                      online_retail_sample.csv are (208 real UCI rows, in the project's
@@ -635,6 +636,7 @@ def main():
                    help="two saved runs: cases that broke, got fixed or stayed the same (no model calls)")
     p.add_argument("--log-score", action="store_true", help="log the held-out cases of this run even if logged before")
     p.add_argument("--no-log", action="store_true", help="never add this run to SCORE_LOG.md")
+    p.add_argument("--held-out", action="store_true", help="also run the held-out cases (their first run is counted)")
     args = p.parse_args()
     if args.compare:
         runs = []
@@ -647,6 +649,11 @@ def main():
         import test_eval_cleaning
         sys.exit(test_eval_cleaning.main())
     cases = build_cases(args.data_dir, args.cases)
+    if not args.cases and not args.held_out:  # held-out cases run only when named or with --held-out
+        skipped = [c["id"] for c in cases if c.get("held_out")]
+        cases = [c for c in cases if not c.get("held_out")]
+        if skipped:
+            print(f"held-out cases not run (name them with --cases, or add --held-out): {', '.join(skipped)}")
     missing = {"telco_inject", "chipotle_repeats", "online_retail"} - {c["id"] for c in cases}
     if missing and not args.cases:
         print(f"skip {', '.join(sorted(missing))}: data file not found in {DATA_DIRS} (use --data-dir)")
