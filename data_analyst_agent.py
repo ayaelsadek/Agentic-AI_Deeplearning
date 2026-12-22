@@ -1425,9 +1425,11 @@ class DataAnalystAgent:
         )
 
     # ---------- clean once ----------
-    def clean_data(self) -> dict:
-        """_clean_data, plus the anonymous developer log when cleaning failed (no data, no code in it)"""
-        c = self._clean_data()
+    def clean_data(self, mode: str = "hybrid", apply=None) -> dict:
+        """mode "hybrid" (default, no model call): fixed safe steps + the suggestions in `apply` (a list of
+        suggestion ids; None = the recommended ones), see cleaning.py. mode "model": the model writes the
+        cleaning code (_clean_data). Plus the anonymous developer log when cleaning failed."""
+        c = self._clean_hybrid(apply) if mode == "hybrid" else self._clean_data()
         if c.get("status") != "OK" and self.df is not None:
             self.report_error("cleaning", c.get("error") or "", category=["cleaning"])
         return c
@@ -1520,6 +1522,41 @@ class DataAnalystAgent:
         self.cleaning = None
         self.notes = self.find_data_issues()
         self.steps = []
+
+    def cleaning_suggestions(self) -> list:
+        """what hybrid cleaning would suggest for the loaded data, before anything is applied (no model call):
+        [{"id", "kind", "column", "rows_affected", "recommended", "text"}]"""
+        if getattr(self, "df_raw", None) is None:
+            return []
+        import cleaning
+        return cleaning.suggest(cleaning.safe_steps(self.df_raw)[0])
+
+    def _clean_hybrid(self, apply=None) -> dict:
+        """fixed safe steps + chosen suggestions, always from the raw table (so a new choice replaces the old)"""
+        if self.df is None:
+            return {"status": "FAILED", "error": "No data loaded."}
+        import cleaning
+        raw = self.df_raw
+        try:
+            r = cleaning.apply(raw, apply)
+        except Exception as e:
+            return {"status": "FAILED", "error": f"{type(e).__name__}: {e}"}
+        self.df = r["clean"]
+        self.df_info = self.describe_df()
+        log = r["log"]
+        self.cleaning = {"log": log, "code": r["code"], "rows_before": len(raw), "rows_after": len(self.df),
+                         "summary": cleaning_summary(raw, self.df), "suggestions": r["suggestions"], "mode": "hybrid"}
+        self.notes = ["DATA ALREADY CLEANED (do not clean again): " + "; ".join(
+            f"{x.get('column')}: {x.get('action')}" for x in log)] + self.find_data_issues()
+        skipped = [x for x in r["suggestions"] if not x["applied"]]
+        if skipped:  # the analysis should know what was left as it is, e.g. repeated rows that are real orders
+            self.notes.append("Cleaning left these as they are (the user did not apply them): "
+                              + " ".join(x["text"] for x in skipped))
+        self.steps = []
+        self.record_step({"question": "Clean the data", "status": "OK", "code": r["code"],
+                          "result": f"rows {len(raw)} -> {len(self.df)}; " + "; ".join(
+                              f"{x.get('column')}: {x.get('action')} ({x.get('rows_affected')} rows)" for x in log)})
+        return {"status": "OK", **self.cleaning}
 
     def find_data_issues(self) -> list:
         """

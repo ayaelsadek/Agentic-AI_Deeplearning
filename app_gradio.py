@@ -190,8 +190,9 @@ LOGO = os.path.join(tempfile.gettempdir(), "owl-logo-96.jpg")
 
 HELP = {  # who does what: one line under each action
     "data": "Your file stays in this session only. The agent reads it; nothing is uploaded anywhere else.",
-    "clean": "The agent writes cleaning code ONCE (trims spaces, merges spelling variants, removes exact copies) "
-             "and runs it in a sandbox. Number and date columns are converted by fixed code. You can undo it.",
+    "clean": "Fixed, tested code trims spaces, merges values that differ only by letter case and converts number "
+             "and date columns. No model call, so it is free. Doubtful fixes (repeated rows, placeholders, possible "
+             "typos) are listed as suggestions: tick or untick them and apply. You can undo it.",
     "ask": "The agent writes Python for your question, runs it in a sandbox, checks the result (fixed rules + a "
            "reviewer model), then explains it in plain words. Every number comes from the code.",
     "log": "Every answer is added here. Tick the ones the report should use.",
@@ -214,6 +215,7 @@ def refresh(s):
     choices = [(icon.get(st["status"], "❌ ") + st["question"][:70], i) for i, st in enumerate(steps)]
     picked = [i for i, st in enumerate(steps) if st["status"] == "OK"]
     clean_file = None
+    sugs = c.get("suggestions") or []
     if c:
         clean_file = os.path.join(tempfile.mkdtemp(), "clean_data.csv")
         a.df.to_csv(clean_file, index=False, encoding="utf-8-sig")
@@ -231,7 +233,10 @@ def refresh(s):
             pd.DataFrame(c.get("log") or []) if c else None,
             c.get("summary") if c else None,
             c.get("code") or "",
-            clean_file)
+            clean_file,
+            gr.update(choices=[(("⭐ " if x["recommended"] else "") + x["text"][:220], x["id"]) for x in sugs],
+                      value=[x["id"] for x in sugs if x.get("applied")], visible=bool(sugs)),
+            gr.update(visible=bool(sugs)))
 
 
 def load_file(file, s):
@@ -262,13 +267,21 @@ def clean(s):
         return s, [], "Load data first."
     if getattr(a, "cleaning", None):
         return s, gr.update(), ""
-    err = spend(s)
-    if err:
-        return s, gr.update(), err
-    c = a.clean_data()
+    c = a.clean_data()  # hybrid: fixed code + the recommended suggestions, no model call, so nothing is spent
     if c["status"] != "OK":
         return s, gr.update(), f"❌ Cleaning failed: {c.get('error', '')[-300:]}"
     return s, [], ""  # answers made on the raw data are no longer valid
+
+
+def apply_suggestions(picked, s):
+    """clean again from the raw data with the suggestions the user ticked"""
+    a = agent_of(s)
+    if a.df is None:
+        return s, [], "Load data first."
+    c = a.clean_data(apply=list(picked or []))
+    if c["status"] != "OK":
+        return s, gr.update(), f"❌ Cleaning failed: {c.get('error', '')[-300:]}"
+    return s, [], ""
 
 
 def undo(s):
@@ -515,6 +528,9 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
             data_msg = gr.Markdown()
             clean_btn = gr.Button("🧹 Clean data", variant="primary", visible=False)
             undo_btn = gr.Button("↩️ Undo cleaning", size="sm", visible=False)
+            sugg = gr.CheckboxGroup(choices=[], label="Suggested fixes (ticked = applied, ⭐ = recommended)",
+                                    visible=False)
+            apply_btn = gr.Button("Apply ticked fixes", size="sm", visible=False)
             gr.Markdown(HELP["clean"], elem_classes="help")
             with gr.Accordion("⚠️ Data issues found", open=False, visible=False) as issues_acc:
                 issues = gr.Markdown()
@@ -597,7 +613,7 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
                         rep_file = gr.File(label="Report with charts (.html)")
 
     VIEW = [info, clean_btn, undo_btn, issues_acc, issues, log, log_empty, empty, main, preview_acc, preview,
-            clean_acc, clean_log, clean_summary, clean_code, clean_file]
+            clean_acc, clean_log, clean_summary, clean_code, clean_file, sugg, apply_btn]
     demo.load(new_session, None, [s], **PRIVATE) \
         .then(sign_in_hf if OAUTH_ON else sign_in, [s], [s, mem_status, share_btn, clear_btn], **PRIVATE) \
         .then(refresh, [s], VIEW, **PRIVATE) \
@@ -620,6 +636,7 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
     busy(clean_btn.click, clean, [s], [s, cards, data_msg], data_busy, (refresh, [s], VIEW),
          (key_status, [s], [status]))
     undo_btn.click(undo, [s], [s, cards, data_msg], **PRIVATE).then(refresh, [s], VIEW, **PRIVATE)
+    busy(apply_btn.click, apply_suggestions, [sugg, s], [s, cards, data_msg], data_busy, (refresh, [s], VIEW))
     for trigger in (ask_btn.click, q.submit):
         busy(trigger, ask, [q, cards, s], [s, cards, q, mem_note], ask_busy, (refresh, [s], VIEW),
              (key_status, [s], [status]))

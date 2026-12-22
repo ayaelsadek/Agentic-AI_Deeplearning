@@ -9,6 +9,7 @@ data/
 eval_results/
 proposals/
 learned_rules.json
+learned_clean_rules.json
 dev_lessons.json
 __pycache__/
 *.zip

@@ -19,11 +19,15 @@
 # Run (Anaconda Prompt, inside the agent folder):
 #   python eval_cleaning.py --selftest                 check the harness itself, no model calls
 #   python eval_cleaning.py --cleaner fixed            the safe fixed steps only (no model): the baseline
-#   python eval_cleaning.py                            the agent's cleaning (about 1-3 model calls per case)
+#   python eval_cleaning.py                            the agent's default (hybrid) cleaning: no model calls
+#   python eval_cleaning.py --cleaner model            the model writes the cleaning code (1-3 calls per case)
 #   python eval_cleaning.py --cases telco_inject chipotle_repeats
-#   python eval_cleaning.py --data-dir ..\datasets     where Telco-Customer-Churn.csv and chipotle_orders.csv are
+#   python eval_cleaning.py --compare eval_results\cleaning_model_A.json eval_results\cleaning_hybrid_B.json
+#   python eval_cleaning.py --data-dir ..\datasets     where Telco-Customer-Churn.csv, chipotle_orders.csv and
+#                                                      online_retail_sample.csv are (208 real UCI rows, in the project's
+#                                                      datasets folder)
 #
-# Model calls: 1 per case when the first cleaning code passes, up to 1 + max_fix_attempts when it is sent
+# Model calls (--cleaner model only): 1 per case when the first cleaning code passes, up to 1 + max_fix_attempts when it is sent
 # back. 7 cases, so about 7-20 calls per run.
 import argparse
 import json
@@ -113,11 +117,21 @@ def find_file(name: str, data_dir: str = None) -> str:
     return None
 
 
-def _case(cid, kind, dirty, truth, faults, keep, note, columns=None):
+def _case(cid, kind, dirty, truth, faults, keep, note, columns=None, held_out=False):
     """dirty: the table cleaning gets. truth: the right cleaned table, one row per row that must stay
     (truth row i = dirty row keep[i]). faults: cells and names that were broken on purpose."""
     return {"id": cid, "kind": kind, "dirty": dirty.reset_index(drop=True), "truth": truth.reset_index(drop=True),
-            "faults": faults, "keep": keep, "note": note, "columns": columns or {}}
+            "faults": faults, "keep": keep, "note": note, "columns": columns or {}, "held_out": bool(held_out)}
+
+
+def make_case(cid, dirty, truth, faults, keep, note, held_out=False, kind=None):
+    """for other files (cleaning_cases_unseen.py). faults, each a dict:
+       {"kind": "trim" | "case_variant" | "placeholder", "row": <dirty row>, "col": <truth column>, "dirty": <value>}
+       {"kind": "duplicate_row", "row": <dirty row of the copy>, "of": <dirty row it copies>}
+       {"kind": "column_name", "col": <right name>, "dirty": <name in the dirty table>}
+    keep[i] = the dirty row that truth row i comes from. A truth cell may be AnyOf(a, b) when both are right.
+    held_out=True: measured only; the cleaning learning loop skips it until its first run is in SCORE_LOG.md."""
+    return _case(cid, kind or ("held_out" if held_out else "trap"), dirty, truth, faults, keep, note, held_out=held_out)
 
 
 def _inject(df: pd.DataFrame, rng, text_trim: dict, case_cols: dict, placeholders: dict, rename: dict,
@@ -148,7 +162,8 @@ def _inject(df: pd.DataFrame, rng, text_trim: dict, case_cols: dict, placeholder
             faults.append({"kind": "case_variant", "row": i, "col": col, "dirty": dirty.at[i, col]})
     for col, n in text_trim.items():
         for i in pick(col, n):
-            dirty.at[i, col] = "  " + str(truth.at[i, col]) + " "
+            truth.at[i, col] = re.sub(r"\s+", " ", str(truth.at[i, col])).strip()  # the right value has no outer spaces
+            dirty.at[i, col] = "  " + truth.at[i, col] + " "
             faults.append({"kind": "trim", "row": i, "col": col, "dirty": dirty.at[i, col]})
     for col, (n, word) in placeholders.items():
         for i in pick(col, n):
@@ -210,6 +225,23 @@ def case_chipotle_inject(data_dir=None):
     return _case("chipotle_repeats", "trap", dirty, truth, faults, keep,
                  f"{len(df)} real Chipotle rows from 25 orders, {n} of them repeat an earlier row exactly: "
                  "the same item ordered twice, so every row must stay. Plus spaces and case variants in item_name")
+
+
+def case_online_retail(data_dir=None):
+    path = find_file("online_retail_sample.csv", data_dir)
+    if not path:
+        return None
+    rng = np.random.default_rng(SEED)
+    df = pd.read_csv(path)
+    dirty, truth, faults, keep = _inject(df, rng, text_trim={"Description": 3}, case_cols={"Country": 3},
+                                         placeholders={}, rename={}, dup_rows=0)
+    c = int(df["InvoiceNo"].astype(str).str.startswith("C").sum())
+    return _case("online_retail", "trap", dirty, truth, faults, keep,
+                 f"{len(df)} real UCI Online Retail rows from 24 invoices: {c} cancellation rows (InvoiceNo 'C548469', "
+                 f"under 2% of rows, so a number conversion would blank them) must stay text, {int((df['Quantity'] < 0).sum())} "
+                 f"negative quantities must stay, {int(df['CustomerID'].isna().sum())} blank CustomerID must stay blank, "
+                 f"{int(df.duplicated().sum())} repeated rows must stay (no unique id). Plus spaces in Description and "
+                 "case variants in Country")
 
 
 def case_arabic():
@@ -290,13 +322,27 @@ def case_ids_near_duplicates():
 
 def build_cases(data_dir=None, ids=None) -> list:
     out = []
-    for make in (lambda: case_telco(data_dir), lambda: case_chipotle_inject(data_dir), case_arabic,
+    for make in (lambda: case_telco(data_dir), lambda: case_chipotle_inject(data_dir),
+                 lambda: case_online_retail(data_dir), case_arabic,
                  case_keep_text, case_placeholders, case_ids_near_duplicates):
         c = make()
         if c is None:
             continue
         if not ids or c["id"] in ids:
             out.append(c)
+    try:  # unseen cases written by the unseen-data work (held out: measured, never learned from first)
+        import cleaning_cases_unseen
+        for make in getattr(cleaning_cases_unseen, "CASES", []):
+            try:
+                c = make(data_dir)
+            except Exception as e:
+                print(f"skip an unseen cleaning case: {type(e).__name__}: {e}")
+                continue
+            if c is not None and (not ids or c["id"] in ids):
+                c["held_out"] = c.get("held_out", True)
+                out.append(c)
+    except ImportError:
+        pass
     return out
 
 
@@ -406,27 +452,23 @@ def score_case(case: dict, clean: pd.DataFrame) -> dict:
 
 # ------------------------------------------------------------------ cleaners
 def fixed_cleaner():
-    """the safe fixed steps of the hybrid design, with no model: trim column names, trim text and merge
-    case variants (merge_case_variants), convert columns that are cleanly numbers or dates (auto_types,
-    the same step the agent runs first). It never removes rows: duplicates are a suggestion, not a fix."""
-    from helpers import merge_case_variants
-    from data_analyst_agent import auto_types
+    """only the safe fixed steps of hybrid cleaning (cleaning.safe_steps), no suggestions applied: trim column
+    names, trim text and merge case variants, convert columns that are cleanly numbers or dates. Never removes rows."""
+    import cleaning
 
     def run(path: str) -> dict:
-        df = pd.read_csv(path)
-        df.columns = [str(c).strip() for c in df.columns]
-        for c in df.columns:
-            if df[c].dtype == object or pd.api.types.is_string_dtype(df[c]):
-                df[c] = merge_case_variants(df[c])
-        df, _ = auto_types(df, share=0.98)
-        return {"status": "OK", "clean": df, "calls": 0, "log": [], "code": ""}
+        df, log = cleaning.safe_steps(pd.read_csv(path))
+        return {"status": "OK", "clean": df, "calls": 0, "log": log, "code": ""}
     return run
 
 
-def agent_cleaner(model: str = None, learn: bool = False):
-    """the agent's own cleaning step (clean_data), exactly as the app runs it"""
+def agent_cleaner(model: str = None, learn: bool = False, mode: str = "hybrid"):
+    """the agent's own cleaning step (clean_data), exactly as the app runs it. mode "hybrid": fixed steps +
+    the recommended suggestions (what the user gets with one click, no model call); "model": the model writes it"""
     from data_analyst_agent import DataAnalystAgent
-    agent = DataAnalystAgent(model=model) if model else DataAnalystAgent()
+    # hybrid cleaning makes no model call, so it runs without an API key too
+    key = None if mode == "model" or os.getenv("GROQ_API_KEY") else "hybrid-needs-no-key"
+    agent = DataAnalystAgent(**({"model": model} if model else {}), **({"api_key": key} if key else {}))
     agent.memory = None
     if learn:
         agent.enable_lessons()
@@ -434,7 +476,7 @@ def agent_cleaner(model: str = None, learn: bool = False):
     def run(path: str) -> dict:
         agent.load_data(path, "csv")
         agent.llm_calls = 0
-        c = agent.clean_data()
+        c = agent.clean_data(mode=mode)
         return {"status": c.get("status"), "clean": agent.df if c.get("status") == "OK" else None,
                 "calls": getattr(agent, "llm_calls", 0), "log": c.get("log") or [], "code": c.get("code") or "",
                 "error": c.get("error"), "system": c.get("system"), "daily_limit": c.get("daily_limit")}
@@ -525,28 +567,95 @@ def run_all(cleaner, cases: list, meta: dict, out_dir: str = None) -> list:
     return rows
 
 
+def compare_runs(old: dict, new: dict) -> str:
+    """two saved cleaning runs: cases that broke, got fixed or stayed the same, with the score changes"""
+    a = {r["id"]: r for r in old.get("results", [])}
+    b = {r["id"]: r for r in new.get("results", [])}
+    groups = {"broke": [], "fixed": [], "still failing": [], "still passing": [], "only in one run": []}
+    for cid in list(a) + [c for c in b if c not in a]:
+        if cid not in a or cid not in b:
+            groups["only in one run"].append(cid)
+            continue
+        pa, pb = a[cid]["passed"], b[cid]["passed"]
+        key = ("still passing" if pb else "broke") if pa else ("fixed" if pb else "still failing")
+        diff = (f"fixed {a[cid]['fixed']}/{a[cid]['faults']} -> {b[cid]['fixed']}/{b[cid]['faults']}, "
+                f"damaged {a[cid]['damaged']} -> {b[cid]['damaged']}, rows off {a[cid]['rows_off']} -> {b[cid]['rows_off']}")
+        why = ", ".join(f"{k} x{v}" for k, v in (b[cid].get("classes") or {}).items())
+        groups[key].append(f"{cid} ({diff}" + (f"; {why}" if why and not pb else "") + ")")
+    ra, rb = old.get("results", []), new.get("results", [])
+    total = lambda rows, k: sum(r.get(k) or 0 for r in rows)
+    lines = [f"# Compare cleaning: {old['meta'].get('cleaner')} {old['meta'].get('started')} -> "
+             f"{new['meta'].get('cleaner')} {new['meta'].get('started')}", "",
+             f"Cases passed: {sum(r['passed'] for r in ra)}/{len(ra)} -> {sum(r['passed'] for r in rb)}/{len(rb)} · "
+             f"faults fixed {total(ra, 'fixed')}/{total(ra, 'faults')} -> {total(rb, 'fixed')}/{total(rb, 'faults')} · "
+             f"damaged {total(ra, 'damaged')} -> {total(rb, 'damaged')} · model calls {total(ra, 'calls')} -> {total(rb, 'calls')}", ""]
+    if set(a) != set(b):
+        lines += ["⚠️ The two runs have different cases: compare the cases in both, not the totals.", ""]
+    for name, items in groups.items():
+        if items:
+            lines += [f"**{name.capitalize()} ({len(items)})**"] + [f"- {x}" for x in items] + [""]
+    return "\n".join(lines)
+
+
+def log_held_out(rows: list, cases: list, meta: dict, force: bool = False) -> str:
+    """SCORE_LOG.md (score_log.py): one cleaning line for the held-out cases whose first run this is.
+    force (--log-score): log every held-out case of the run, marked as a re-run when it was logged before"""
+    import score_log
+    held = {c["id"] for c in cases if c.get("held_out")}
+    done = [r for r in rows if r["id"] in held and not r.get("system") and not r.get("daily_limit")]
+    first = [r for r in done if not score_log.counted("cleaning", r["id"])]
+    pick = done if force else first
+    if not pick:
+        return ""
+    ok = sum(r["passed"] for r in pick)
+    faults, fixed = sum(r["faults"] for r in pick), sum(r["fixed"] for r in pick)
+    note = [] if len(first) == len(pick) else ["re-run (not a first try)"]
+    note.append(f"faults fixed {fixed}/{faults}, damaged cells {sum(r['damaged'] for r in pick)}, "
+                f"rows off {sum(r['rows_off'] for r in pick)}")
+    if len(first) == len(pick):
+        note.append(f"counted cleaning cases so far: {score_log.total('cleaning') + len(pick)}")
+    line = score_log.append("cleaning", ", ".join(r["id"] for r in pick), score_log.score_text(ok, len(pick), "cases"),
+                            f"{meta.get('cleaner')} cleaning", "; ".join(note))
+    print("SCORE_LOG.md: " + line.strip())
+    return line
+
+
 def main():
     p = argparse.ArgumentParser(description="Evaluate the one-time data cleaning step")
-    p.add_argument("--cleaner", choices=["agent", "fixed"], default="agent",
-                   help="agent: the agent's clean_data (model calls); fixed: the safe fixed steps only (no calls)")
+    p.add_argument("--cleaner", choices=["hybrid", "model", "fixed"], default="hybrid",
+                   help="hybrid: the agent's default cleaning, fixed steps + recommended suggestions (no calls); "
+                        "model: the model writes the cleaning code (calls); fixed: the safe steps only, no suggestions")
     p.add_argument("--cases", nargs="*", help="only these case ids")
     p.add_argument("--model", help="model for the agent's cleaning (default: the agent's default)")
     p.add_argument("--data-dir", help="folder with Telco-Customer-Churn.csv and chipotle_orders.csv")
     p.add_argument("--learn", action="store_true", help="agent cleaner with dev lessons on")
     p.add_argument("--out", default="eval_results", help="folder for results (default eval_results)")
     p.add_argument("--selftest", action="store_true", help="test the harness itself, no model calls")
+    p.add_argument("--compare", nargs=2, metavar=("OLD.json", "NEW.json"),
+                   help="two saved runs: cases that broke, got fixed or stayed the same (no model calls)")
+    p.add_argument("--log-score", action="store_true", help="log the held-out cases of this run even if logged before")
+    p.add_argument("--no-log", action="store_true", help="never add this run to SCORE_LOG.md")
     args = p.parse_args()
+    if args.compare:
+        runs = []
+        for path in args.compare:
+            with open(path, encoding="utf-8") as f:
+                runs.append(json.load(f))
+        print(compare_runs(*runs))
+        return
     if args.selftest:
         import test_eval_cleaning
         sys.exit(test_eval_cleaning.main())
     cases = build_cases(args.data_dir, args.cases)
-    missing = {"telco_inject", "chipotle_repeats"} - {c["id"] for c in cases}
+    missing = {"telco_inject", "chipotle_repeats", "online_retail"} - {c["id"] for c in cases}
     if missing and not args.cases:
         print(f"skip {', '.join(sorted(missing))}: data file not found in {DATA_DIRS} (use --data-dir)")
-    cleaner = agent_cleaner(args.model, args.learn) if args.cleaner == "agent" else fixed_cleaner()
-    meta = {"cleaner": args.cleaner if args.cleaner == "fixed" else f"agent {args.model or ''}".strip(),
+    cleaner = fixed_cleaner() if args.cleaner == "fixed" else agent_cleaner(args.model, args.learn, args.cleaner)
+    meta = {"cleaner": args.cleaner + (f" {args.model}" if args.model and args.cleaner == "model" else ""),
             "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "cases": [c["id"] for c in cases]}
-    run_all(cleaner, cases, meta, args.out)
+    rows = run_all(cleaner, cases, meta, args.out)
+    if not args.no_log:
+        log_held_out(rows, cases, meta, args.log_score)
 
 
 if __name__ == "__main__":

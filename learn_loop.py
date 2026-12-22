@@ -5,6 +5,7 @@
 #   python learn_loop.py --dataset horror --budget 80     stop verifying when about 80 model calls are used
 #   python learn_loop.py --rules                          list the rules and their status (no calls)
 #   python test_learn_loop.py                             the whole loop with a fake model: no API quota
+#   python learn_loop.py --cleaning [--mode model]        the cleaning loop (clean_loop.py)
 #
 # What happens, in order:
 #   1. RUN       the questions are asked with lessons and rules on (dev_lessons.py, like eval.py --learn).
@@ -582,6 +583,11 @@ class Loop:
         if datasets is None:
             from golden_sets import DATASETS
             datasets = DATASETS
+        # unseen sets are never used to make or check rules before their first run is counted in SCORE_LOG.md
+        # (that would be tuning on the test); after it, they are ordinary data
+        import score_log
+        self.locked_unseen = [n for n, sp in datasets.items() if sp.get("unseen") and not score_log.counted("questions", n)]
+        datasets = {n: sp for n, sp in datasets.items() if n not in self.locked_unseen}
         self.datasets, self.rules, self.lesson_store = datasets, rules or RuleBook(), lesson_store
         self.agent_factory = agent_factory or self._real_agent
         self.out_dir, self.proposals_dir, self.budget, self.log = out_dir, proposals_dir, budget, log
@@ -884,6 +890,9 @@ def main():
     p.add_argument("--ids", nargs="*", help="only these questions")
     p.add_argument("--budget", type=int, default=120, help="stop verifying after about this many model calls")
     p.add_argument("--rules", action="store_true", help="list the rules and their status (no calls)")
+    if "--cleaning" in sys.argv[1:]:  # the cleaning loop has its own options: clean_loop.py --help
+        import clean_loop
+        return clean_loop.main([x for x in sys.argv[1:] if x != "--cleaning"])
     args = p.parse_args()
     book = RuleBook()
     if args.rules:
@@ -902,6 +911,8 @@ def main():
     if not name:
         p.error("give --dataset or --from")
     loop = Loop(None, book, budget=args.budget)
+    if name in loop.locked_unseen:
+        p.error(f"{name} is an unseen set: it is not learned from before its first run is counted in SCORE_LOG.md")
     path = loop.cycle(name, args.ids, rows)
     print(f"\nReport: {path}\nCalls used: about {loop.calls}")
     return 0
