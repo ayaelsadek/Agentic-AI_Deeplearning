@@ -73,7 +73,7 @@ def test_doing_nothing_fixes_nothing_and_damages_nothing():
 def test_fixed_steps_baseline():
     """the hybrid design's safe steps fix every cell fault and damage nothing; duplicates are left
     for the suggestion step, so only the cases with real copies fail"""
-    rows = {r["id"]: r for r in (ec.run_case(c, ec.fixed_cleaner()) for c in ec.build_cases())}
+    rows = {r["id"]: r for r in (ec.run_case(c, ec.fixed_cleaner()) for c in ec.build_cases() if not c.get("held_out"))}
     for cid, r in rows.items():
         assert r["damaged"] == 0 and set(r["classes"]) <= {"missed_duplicates"}, (cid, r["examples"])
     assert rows["arabic_names"]["passed"] and rows["keep_text"]["passed"] and rows["placeholders"]["passed"]
@@ -85,7 +85,7 @@ def test_fixed_steps_baseline():
 def test_dropping_every_exact_duplicate_breaks_chipotle_but_fixes_ids():
     """what today's cleaning prompt asks for (rule 2): right for copied ids, wrong for repeated orders"""
     rows = {r["id"]: r for r in (ec.run_case(c, _fixed_then(lambda d: d.drop_duplicates().reset_index(drop=True)))
-                                 for c in ec.build_cases())}
+                                 for c in ec.build_cases() if not c.get("held_out"))}
     assert rows["id_duplicates"]["passed"], rows["id_duplicates"]
     if "telco_inject" in rows:
         assert rows["telco_inject"]["passed"], rows["telco_inject"]["examples"]
@@ -164,12 +164,12 @@ def test_the_real_agent_cleaning_path_with_a_fake_model():
             "    if pd.api.types.is_string_dtype(clean[c]) or clean[c].dtype == object:\n        clean[c] = merge_case_variants(clean[c])\n"
             "clean = clean.drop_duplicates().reset_index(drop=True)\n```")
     agent = daa.DataAnalystAgent(api_key="test-no-calls")
-    agent.memory = None
+    agent.memory, agent.failure_log = None, None
     agent.generate = lambda system, user, temperature=0.3: code
 
     def cleaner(path):
         agent.load_data(path, "csv")
-        c = agent.clean_data()
+        c = agent.clean_data(mode="model")
         return {"status": c.get("status"), "clean": agent.df, "calls": 1, "log": c.get("log") or [],
                 "code": c.get("code") or "", "error": c.get("error")}
     cases = _by_id(ec.build_cases(ids=["id_duplicates", "arabic_names", "chipotle_repeats"]))
@@ -178,6 +178,105 @@ def test_the_real_agent_cleaning_path_with_a_fake_model():
     if "chipotle_repeats" in cases:
         r = ec.run_case(cases["chipotle_repeats"], cleaner)
         assert not r["passed"] and "dropped_good_rows" in r["classes"], r
+
+
+def test_hybrid_cleaning_passes_every_case_with_no_model_call():
+    """the agent's default cleaning (cleaning.py through clean_data()): safe steps + recommended suggestions"""
+    try:
+        import data_analyst_agent  # noqa: F401
+    except ImportError as e:
+        print(f"  skip (the agent does not import here: {e})")
+        return
+    cleaner = ec.agent_cleaner(mode="hybrid")
+    for case in [c for c in ec.build_cases() if not c.get("held_out")]:  # held-out cases measure, tests don't tune to them
+        r = ec.run_case(case, cleaner)
+        assert r["passed"] and r["calls"] == 0, (case["id"], r["classes"], r["examples"])
+
+
+def test_hybrid_suggestions_are_explained_and_reversible():
+    import cleaning
+    cases = _by_id(ec.build_cases(ids=["id_duplicates", "chipotle_repeats", "placeholders", "arabic_names"]))
+    sug = {x["id"]: x for x in cleaning.suggest(cleaning.safe_steps(cases["id_duplicates"]["dirty"])[0])}
+    assert sug["duplicate_rows"]["recommended"] and "customer_id" in sug["duplicate_rows"]["text"]
+    if "chipotle_repeats" in cases:  # no unique id: repeats are kept unless the user ticks them
+        raw = cases["chipotle_repeats"]["dirty"]
+        sug = {x["id"]: x for x in cleaning.suggest(cleaning.safe_steps(raw)[0])}
+        assert not sug["duplicate_rows"]["recommended"]
+        assert len(cleaning.apply(raw)["clean"]) == len(raw)
+        assert len(cleaning.apply(raw, ["duplicate_rows"])["clean"]) < len(raw)  # the user's choice wins
+        assert len(cleaning.apply(raw, [])["clean"]) == len(raw)                # and can be taken back
+    # placeholders in a number column: the fixed step already reads it as numbers with them missing
+    r = cleaning.apply(cases["placeholders"]["dirty"])
+    assert pd.api.types.is_numeric_dtype(r["clean"]["rating"]) and r["clean"]["rating"].isna().sum() == 5
+    # placeholders in a text column: suggested, not applied
+    tx = pd.DataFrame({"city": ["Cairo", "-", "Giza", "Cairo", "N/A", "Alex"], "n": range(6)})
+    sug = cleaning.suggest(cleaning.safe_steps(tx)[0])
+    assert [x["id"] for x in sug] == ["placeholders:city"] and not sug[0]["recommended"]
+    assert cleaning.apply(tx, ["placeholders:city"])["clean"]["city"].isna().sum() == 2
+    # Arabic letter variants are never merged on their own
+    ar = pd.DataFrame({"name": ["فندق الأندلس"] * 6 + ["فندق الاندلس"], "night": range(7)})
+    sug = cleaning.suggest(cleaning.safe_steps(ar)[0])
+    assert [x["kind"] for x in sug] == ["arabic_letters"] and not sug[0]["recommended"]
+    assert cleaning.apply(ar)["clean"]["name"].tolist() == ar["name"].tolist()
+    # a typo is suggested, not applied; numbers that differ are never typos
+    t = pd.DataFrame({"pay": ["Electronic check"] * 8 + ["Electronic chek"], "room": ["Room 101"] * 8 + ["Room 102"], "night": range(9)})
+    sug = cleaning.suggest(cleaning.safe_steps(t)[0])
+    assert [x["id"] for x in sug] == ["spelling:pay"] and not sug[0]["recommended"]
+    assert cleaning.apply(t, ["spelling:pay"])["clean"]["pay"].nunique() == 1
+
+
+def test_agent_hybrid_cleaning_notes_and_undo():
+    try:
+        import data_analyst_agent as daa
+    except ImportError as e:
+        print(f"  skip (the agent does not import here: {e})")
+        return
+    a = daa.DataAnalystAgent(api_key="test-no-calls")
+    a.failure_log = None
+    a.generate = lambda *x, **k: (_ for _ in ()).throw(AssertionError("hybrid cleaning must not call a model"))
+    raw = pd.DataFrame({"order_id": [1, 1, 1, 2], "item": ["Bowl", "Bowl", "bowl ", "Taco"], "price": [5, 5, 6, 3]})
+    a.load_data(raw.to_csv(index=False).encode(), "csv")
+    c = a.clean_data()
+    assert c["status"] == "OK" and c["rows_after"] == 4 and a.df["item"].tolist() == ["Bowl", "Bowl", "Bowl", "Taco"]
+    assert not a.cleaning["suggestions"][0]["recommended"]  # order 1 has other items: no unique id, rows kept
+    assert any("left these as they are" in n for n in a.notes)  # the analysis knows the repeats were kept
+    assert a.cleaning_suggestions()[0]["id"] == "duplicate_rows"
+    c = a.clean_data(apply=["duplicate_rows"])
+    assert c["rows_after"] == 3 and a.steps[-1]["question"] == "Clean the data"
+    a.undo_cleaning()
+    assert len(a.df) == 4 and a.cleaning is None
+
+
+def test_online_retail_traps():
+    """real UCI rows: cancellations stay text, negatives stay, blank CustomerID stays, repeated rows stay"""
+    cases = _by_id(ec.build_cases(ids=["online_retail"]))
+    if "online_retail" not in cases:
+        print("  skip (online_retail_sample.csv not found)")
+        return
+    case = cases["online_retail"]
+    bad = {
+        "invoice as number": lambda d: d.assign(InvoiceNo=pd.to_numeric(d["InvoiceNo"], errors="coerce")),
+        "negatives removed": lambda d: d.assign(Quantity=d["Quantity"].abs()),
+        "blank customers dropped": lambda d: d.dropna(subset=["CustomerID"]).reset_index(drop=True),
+        "repeats dropped": lambda d: d.drop_duplicates().reset_index(drop=True),
+    }
+    for name, fn in bad.items():
+        r = ec.run_case(case, _fixed_then(fn))
+        assert not r["passed"] and (r["damaged"] or r["rows_off"]), (name, r["classes"])
+    r = ec.run_case(case, ec.fixed_cleaner())
+    assert r["passed"], r["examples"]
+
+
+def test_compare_two_runs():
+    by = _by_id(ec.build_cases(ids=["id_duplicates", "keep_text", "placeholders"]))
+    old = {"meta": {"cleaner": "fixed", "started": "1"},
+           "results": [ec.run_case(by[i], ec.fixed_cleaner()) for i in ("id_duplicates", "keep_text", "placeholders")]}
+    new = {"meta": {"cleaner": "other", "started": "2"}, "results": [
+        ec.run_case(by["id_duplicates"], _fixed_then(lambda d: d.drop_duplicates().reset_index(drop=True))),
+        ec.run_case(by["keep_text"], _fixed_then(lambda d: d.map(lambda v: v.lower() if isinstance(v, str) else v)))]}
+    text = ec.compare_runs(old, new)
+    assert "**Fixed (1)**\n- id_duplicates" in text and "**Broke (1)**\n- keep_text" in text, text
+    assert "**Only in one run (1)**\n- placeholders" in text and "different cases" in text
 
 
 def test_scorecard_lists_cases_and_classes():

@@ -22,6 +22,9 @@
 #   python eval.py --dataset telco --judge             add the LLM wording judge (1 extra call each)
 #   python eval.py --resume eval_results\telco_20261115-0412.json    finish a run stopped by the daily limit
 #   python eval.py --rescore eval_results\telco_20261115-0412.json   re-grade saved answers, no Groq calls
+#   python eval.py --dataset <unseen set>              the first full run on a set marked "unseen": True adds one
+#                                                      line to SCORE_LOG.md (score_log.py); --log-score / --no-log
+#   python eval.py --compare eval_results\telco_A.json eval_results\telco_B.json   what broke / got fixed, no calls
 #   python eval.py --failures failure_log.jsonl        turn logged failures into golden-case drafts
 #   python eval.py --dataset telco --learn             learn from logic mistakes (dev_lessons.py); about 1 in 4
 #                                                      questions is held out: it reads lessons, never writes them
@@ -30,7 +33,7 @@
 #                                                      wrong answers caught, false flags, calls and time)
 #
 # Groq calls: about 2 per question (write code + explain), up to 4 when the code needs fixing,
-# +1 with --clean (once per dataset), +1 per question with --judge.
+# +1 with --clean --clean-mode model (once per dataset; the default hybrid cleaning makes none), +1 per question with --judge.
 import argparse
 import json
 import os
@@ -365,12 +368,13 @@ def run_dataset(name: str, args, previous: dict = None):
         meta.setdefault("started", datetime.now().strftime("%Y-%m-%d %H:%M"))
         meta["file"] = path
         meta.setdefault("ids", args.ids)
+        clean_mode = getattr(args, "clean_mode", "hybrid")
         if args.clean and "cleaning" not in meta:
-            c = agent.clean_data()
-            if agent.lessons is not None:
+            c = agent.clean_data(mode=clean_mode)
+            if agent.lessons is not None and clean_mode == "model":
                 from data_analyst_agent import CLEAN_QUESTION
                 agent.finish_lessons(CLEAN_QUESTION, {"status": c["status"], "code": c.get("code")})
-            meta["cleaning"] = {"status": c["status"], "rows_before": c.get("rows_before"),
+            meta["cleaning"] = {"status": c["status"], "mode": clean_mode, "rows_before": c.get("rows_before"),
                                 "rows_after": c.get("rows_after"), "error": c.get("error"),
                                 # status OK can still hide a loss or case change kept after the last fix try
                                 "warnings": [str(x.get("action"))[9:] for x in c.get("log") or []
@@ -383,7 +387,7 @@ def run_dataset(name: str, args, previous: dict = None):
                       + ", so the questions were not asked. Try again later, or run without --clean.")
                 return None
         elif args.clean:  # resumed run: clean again so the remaining answers use the same kind of data
-            agent.clean_data()
+            agent.clean_data(mode=meta["cleaning"].get("mode", "model"))
         # --clean: the keys stay on the raw file (the true answers); a second key on the agent's cleaned
         # table only says whether a miss came from cleaning (see cleaning_cause)
         cleaned = bool(args.clean and getattr(agent, "cleaning", None))
@@ -428,7 +432,46 @@ def run_dataset(name: str, args, previous: dict = None):
     save(out, meta, rows, name)
     print("\n" + scorecard(name, rows, meta))
     print(f"Saved: {out} and {out[:-5]}.md")
+    if not args.rescore:
+        log_score(name, spec, args, rows, meta, len(questions))
     return rows
+
+
+def log_score(name: str, spec: dict, args, rows: list, meta: dict, n_questions: int):
+    """SCORE_LOG.md: one line for the first full run on an unseen dataset (score_log.py). --log-score logs any
+    full run (marked as a re-run when the dataset already has its first try); --no-log never logs."""
+    import score_log
+    if getattr(args, "no_log", False) or args.ids:
+        return
+    finished = len(rows) == n_questions and not any(r.get("status") == "ERROR" for r in rows)
+    first = not score_log.counted("questions", name)
+    if not finished or not ((spec.get("unseen") and first) or getattr(args, "log_score", False)):
+        return
+    try:  # the unseen thread's lock: questions, keys and data must be the ones locked before the first run
+        from eval_unseen import check_lock
+        problems = check_lock(name, spec) if spec.get("unseen") else []
+    except ImportError:
+        problems = []
+    if problems:
+        print("NOT added to SCORE_LOG.md: the unseen set changed since it was locked: " + "; ".join(map(str, problems)))
+        return
+    ok = sum(r["grade"] in ("exact", "close") for r in rows)
+    exact = sum(r["grade"] == "exact" for r in rows)
+    models = {}
+    for r in rows:
+        for link in (r.get("models") or {}).get("code", []):
+            models[link] = models.get(link, 0) + 1
+    note = [] if first else ["re-run (not a first try)"]
+    if meta.get("cleaning"):
+        note.append(f"after {meta['cleaning'].get('mode', 'model')} cleaning")
+    if meta.get("self_check") == "off":
+        note.append("self-check off")
+    if first:
+        note.append(f"counted questions so far: {score_log.total('questions') + len(rows)}")
+    line = score_log.append("questions", name, score_log.score_text(ok, len(rows), f"{exact} exact"),
+                            ", ".join(sorted(models, key=lambda k: -models[k])[:3]) or meta.get("model", ""),
+                            "; ".join(note))
+    print("SCORE_LOG.md: " + line.strip())
 
 
 # ------------------------------------------------------------------ self-test (no Groq)
@@ -597,6 +640,65 @@ def selftest(args) -> int:
     expect("Misses caused by cleaning" in card and "kept with a warning" in card,
            "scorecard lists misses caused by cleaning and warnings kept after the last fix try")
 
+    before = {"dataset": "t", "meta": {"model": "m1"}, "results": [{"id": "a", "grade": "exact", "detail": ""},
+                                                                   {"id": "b", "grade": "wrong", "detail": "off"},
+                                                                   {"id": "c", "grade": "close", "detail": ""}]}
+    after = {"dataset": "t", "meta": {"model": "m1"}, "results": [{"id": "a", "grade": "wrong", "detail": "missing x"},
+                                                                  {"id": "b", "grade": "exact", "detail": ""},
+                                                                  {"id": "c", "grade": "exact", "detail": ""}]}
+    cmp_text = compare_runs(before, after)
+    expect("**Broke (1)**\n- a (exact -> wrong: missing x)" in cmp_text and "**Fixed (1)**\n- b" in cmp_text
+           and "**Still right (1)**" in cmp_text and "Score: 2/3 -> 2/3" in cmp_text,
+           "--compare lists what broke, what got fixed and what stayed right")
+
+    import score_log
+    import tempfile as _tf
+    tmp_log = os.path.join(_tf.mkdtemp(), "SCORE_LOG.md")
+    old_file, score_log.LOG_FILE = score_log.LOG_FILE, tmp_log
+    old_unseen = sys.modules.get("eval_unseen")
+    sys.modules["eval_unseen"] = type(sys)("eval_unseen")
+    sys.modules["eval_unseen"].check_lock = lambda n, sp: [] if n == "new_set" else [f"{n} is not locked"]
+    try:
+        class _A:
+            ids, no_log, log_score, rescore = None, False, False, None
+        done = [{"id": "a", "grade": "exact", "status": "OK", "models": {"code": ["groq:m"]}},
+                {"id": "b", "grade": "wrong", "status": "OK"}]
+        log_score("seen_set", {}, _A, done, {}, 2)
+        expect(not os.path.exists(tmp_log), "SCORE_LOG: a set that is not unseen is not logged")
+        log_score("new_set", {"unseen": True}, _A, done[:1], {}, 2)
+        expect(not os.path.exists(tmp_log), "SCORE_LOG: an unfinished run is not logged")
+        log_score("new_set", {"unseen": True}, _A, done, {}, 2)
+        log_score("new_set", {"unseen": True}, _A, done, {}, 2)
+        lines = score_log.rows(tmp_log)
+        expect(len(lines) == 1 and lines[0]["kind"] == "questions" and lines[0]["score"].startswith("1 of 2 (1 exact), 95% range")
+               and "counted questions so far: 2" in lines[0]["note"]
+               and lines[0]["models"] == "groq:m", "SCORE_LOG: the first full run on an unseen set is logged once")
+        _A.log_score = True
+        log_score("new_set", {"unseen": True}, _A, done, {}, 2)
+        expect(score_log.rows(tmp_log)[-1]["note"].startswith("re-run"), "SCORE_LOG: --log-score marks a re-run")
+        _A.log_score = False
+        log_score("other_set", {"unseen": True}, _A, done, {}, 2)
+        expect(not score_log.counted("questions", "other_set", tmp_log),
+               "SCORE_LOG: an unseen set that fails its lock check is not logged")
+    finally:
+        score_log.LOG_FILE = old_file
+        if old_unseen is None:
+            sys.modules.pop("eval_unseen", None)
+        else:
+            sys.modules["eval_unseen"] = old_unseen
+
+    print("\n   the cleaning learning loop (test_clean_loop.py)")
+    try:
+        import test_clean_loop
+        for tname in [k for k in dir(test_clean_loop) if k.startswith("test_")]:
+            try:
+                getattr(test_clean_loop, tname)()
+                expect(True, tname)
+            except Exception as e:
+                expect(False, f"{tname}: {type(e).__name__}: {e}")
+    except ImportError as e:
+        print(f"  skip: {type(e).__name__}: {e}")
+
     print("\n   the cleaning eval (test_eval_cleaning.py)")
     try:
         import test_eval_cleaning
@@ -727,6 +829,36 @@ def failures_to_golden(path: str, out: str = "golden_drafts.py") -> int:
     return len(blocks)
 
 
+def compare_runs(old: dict, new: dict) -> str:
+    """two saved runs of the same dataset: what broke, what got fixed, what stayed the same, per question"""
+    right = lambda g: g in ("exact", "close")
+    a = {r["id"]: r for r in old.get("results", [])}
+    b = {r["id"]: r for r in new.get("results", [])}
+    groups = {"broke": [], "fixed": [], "still wrong": [], "still right": [], "only in one run": []}
+    for qid in list(a) + [q for q in b if q not in a]:
+        if qid not in a or qid not in b:
+            groups["only in one run"].append(qid)
+            continue
+        ga, gb = a[qid]["grade"], b[qid]["grade"]
+        key = ("still right" if right(gb) else "broke") if right(ga) else ("fixed" if right(gb) else "still wrong")
+        groups[key].append(f"{qid} ({ga} -> {gb}" + (f": {b[qid]['detail'][:90]}" if key in ("broke", "still wrong") else "")
+                           + ")")
+    score = lambda rows: f"{sum(right(r['grade']) for r in rows)}/{len(rows)}"
+    ma, mb = old.get("meta", {}), new.get("meta", {})
+    lines = [f"# Compare: {old.get('dataset')} {ma.get('started')} -> {mb.get('started')}", "",
+             f"Score: {score(old.get('results', []))} -> {score(new.get('results', []))}", ""]
+    if old.get("dataset") != new.get("dataset"):
+        lines += ["⚠️ Different datasets: the comparison means little.", ""]
+    if ma.get("model") != mb.get("model"):
+        lines += [f"Model: {ma.get('model')} -> {mb.get('model')} (a different model can explain changes)", ""]
+    for name, items in groups.items():
+        if items:
+            lines += [f"**{name.capitalize()} ({len(items)})**"] + [f"- {x}" for x in items] + [""]
+    if groups["broke"]:
+        lines += ["Answers vary between runs: rerun the broken ones with --ids before deciding a change broke them.", ""]
+    return "\n".join(lines)
+
+
 def main():
     p = argparse.ArgumentParser(description="Offline evaluation of the Data Analyst Agent")
     p.add_argument("--dataset", choices=list(DATASETS) + ["all"], help="which golden set to run")
@@ -734,6 +866,9 @@ def main():
     p.add_argument("--ids", nargs="*", help="only these question ids, e.g. tc01 tc05")
     p.add_argument("--model", help="Groq model (default: the agent's default)")
     p.add_argument("--clean", action="store_true", help="run the agent's cleaning first, and check it")
+    p.add_argument("--clean-mode", choices=["hybrid", "model"], default="hybrid",
+                   help="hybrid: fixed steps + recommended suggestions, no model call (default); "
+                        "model: the model writes the cleaning code")
     p.add_argument("--judge", action="store_true", help="LLM wording judge, 1 extra call per answer")
     p.add_argument("--resume", help="a saved results .json: ask only the questions not finished yet")
     p.add_argument("--rescore", help="a saved results .json: re-grade it with no Groq calls")
@@ -743,8 +878,21 @@ def main():
                    help="the small-model reviewer after the code runs (default on)")
     p.add_argument("--learn", action="store_true",
                    help="learn from logic mistakes (dev_lessons.py, separate from user memory)")
+    p.add_argument("--log-score", action="store_true",
+                   help="add this full run to SCORE_LOG.md even if the dataset is not unseen or was logged before")
+    p.add_argument("--no-log", action="store_true", help="never add this run to SCORE_LOG.md")
+    p.add_argument("--compare", nargs=2, metavar=("OLD.json", "NEW.json"),
+                   help="two saved runs: what broke, what got fixed and what stayed the same (no Groq calls)")
     p.add_argument("--failures", help="failure_log.jsonl from the agent: write golden-case drafts (golden_drafts.py)")
     args = p.parse_args()
+
+    if args.compare:
+        runs = []
+        for path in args.compare:
+            with open(path, encoding="utf-8") as f:
+                runs.append(json.load(f))
+        print(compare_runs(*runs))
+        return
 
     if args.failures:
         n = failures_to_golden(args.failures)
@@ -766,7 +914,8 @@ def main():
         args.ids = args.ids or previous.get("meta", {}).get("ids")
     if not args.dataset:
         p.error("pick --dataset (or use --selftest, --resume, --rescore)")
-    names = list(DATASETS) if args.dataset == "all" else [args.dataset]
+    # "all" never includes unseen sets: their first run is the counted one and must be asked for by name
+    names = [n for n, sp in DATASETS.items() if not sp.get("unseen")] if args.dataset == "all" else [args.dataset]
     if args.file and len(names) > 1:
         p.error("--file works with one --dataset at a time")
     for name in names:

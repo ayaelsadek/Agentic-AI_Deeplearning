@@ -308,7 +308,7 @@ def test_cleaning_that_changes_case_is_sent_back():
                     "```python\nclean = df.copy()\nclean['Skills'] = merge_case_variants(clean['Skills'])\nlog = []\n```"])
     prompts = []
     a.generate = lambda system, user, temperature=0.3: (prompts.append(system), next(replies))[1]
-    r = a.clean_data()
+    r = a.clean_data(mode="model")
     assert r["status"] == "OK" and "Letter case changed" in prompts[1] and "'MS-Excel' -> 'ms-excel'" in prompts[1]
     assert a.df["Skills"].iloc[0] == "MS-Excel"
 
@@ -689,7 +689,7 @@ def test_demo5_module_in_a_cleaned_cell_is_sent_back():
     from sandbox import run_sandboxed
     a, prompts = _cleaning_agent(["```python\nimport re\nclean = df.copy()\nclean['pattern'] = re\nlog = []\n```",
                                   GOOD_CLEAN])
-    r = a.clean_data()
+    r = a.clean_data(mode="model")
     assert r["status"] == "OK", r
     assert "column 'pattern' holds the module `re`" in prompts[1]
     assert list(a.df.columns) == ["city", "stipend"] and r["log"][-1]["rows_affected"] == 0
@@ -700,13 +700,13 @@ def test_demo5_module_in_a_cleaned_cell_is_sent_back():
 def test_demo5_object_in_attrs_is_sent_back():
     """pandas copies attrs into every copy and every df[col], so one module there breaks the whole table"""
     a, prompts = _cleaning_agent(["```python\nclean = df.copy()\nclean.attrs['np'] = np\nlog = []\n```", GOOD_CLEAN])
-    assert a.clean_data()["status"] == "OK"
+    assert a.clean_data(mode="model")["status"] == "OK"
     assert "df.attrs['np'] holds the module `numpy`" in prompts[1] and a.df.attrs == {}
 
 
 def test_demo5_cleaning_code_is_checked_like_analysis_code():
     a, prompts = _cleaning_agent(["```python\nimport os\nclean = df.copy()\nlog = []\n```", GOOD_CLEAN])
-    assert a.clean_data()["status"] == "OK"
+    assert a.clean_data(mode="model")["status"] == "OK"
     assert "SafetyError" in prompts[1] and "import os" in prompts[1]
 
 
@@ -759,7 +759,7 @@ def test_list_columns_are_joined_back_to_text_with_no_model_call():
     Lists become "A, B" text again by fixed code: no extra call, and it is in the cleaning log."""
     a, prompts = _cleaning_agent(["```python\nclean = df.copy()\nclean['skills'] = clean['city'].map("
                                   "lambda c: [c, 'SQL', 1.0] if c != 'Pune' else [])\nlog = []\n```"])
-    r = a.clean_data()
+    r = a.clean_data(mode="model")
     assert r["status"] == "OK" and len(prompts) == 1, r
     assert a.df["skills"].tolist()[:2] == ["Delhi, SQL, 1", "Mumbai, SQL, 1"] and pd.isna(a.df["skills"].iloc[2])
     assert any("joined lists back to text" in x["action"] and x["column"] == "skills" for x in r["log"])
@@ -775,7 +775,7 @@ def test_lists_that_cannot_be_joined_go_back_to_the_model():
     assert "comma" in " ".join(problems) and out["fine"].tolist() == ["x, y", None] and log[0]["column"] == "fine"
     a, prompts = _cleaning_agent(["```python\nclean = df.copy()\nclean['who'] = [['Smith, John']] * len(clean)\nlog = []\n```",
                                   GOOD_CLEAN])
-    assert a.clean_data()["status"] == "OK" and "an item has a comma itself" in prompts[1]
+    assert a.clean_data(mode="model")["status"] == "OK" and "an item has a comma itself" in prompts[1]
 
 
 def test_cleaning_climbs_the_error_ladder():
@@ -783,7 +783,7 @@ def test_cleaning_climbs_the_error_ladder():
     targeted hint on a repeat, and a fresh rewrite on the last try, like questions."""
     bad = "```python\nclean = df.copy()\nclean['city'] = clean['city'].apply(lambda x: x.astype(str))\nlog = []\n```"
     a, prompts = _cleaning_agent([bad, bad, bad, GOOD_CLEAN])
-    r = a.clean_data()
+    r = a.clean_data(mode="model")
     assert r["status"] == "OK", r
     assert "Targeted hint" not in prompts[1] and "Targeted hint" in prompts[2] and "ONE Python value" in prompts[2]
     assert "do NOT patch that code" in prompts[3] and "cleans the data" in prompts[3]
@@ -797,10 +797,10 @@ def test_cleaning_with_no_model_is_a_system_failure():
     def no_model(system, user, temperature=0.3):
         raise daa.LLMError("No model could answer the code step.")
     a.generate = no_model
-    r = a.clean_data()
+    r = a.clean_data(mode="model")
     assert r["status"] == "FAILED" and r["system"] is True and r["daily_limit"] is False
     b, _ = _cleaning_agent(["```python\nclean = 5\nlog = []\n```"] * 4)
-    r2 = b.clean_data()
+    r2 = b.clean_data(mode="model")
     assert r2["status"] == "FAILED" and not r2.get("system")  # its own code: the run goes on
 
 
@@ -820,12 +820,12 @@ def test_cleaning_keeps_each_try_error_when_no_model_answers_later():
     a.generate = gen
     logged = []
     a.log_failure = lambda q, tries, code, final: logged.append((q, [t["error"] for t in tries], final))
-    r = a.clean_data()
+    r = a.clean_data(mode="model")
     assert r["status"] == "FAILED" and r["system"] is True
     assert r["try_errors"] and "AttributeError" in r["try_errors"][0] and "'str' object" in r["try_errors"][0]
     assert logged and logged[0][0] == daa.CLEAN_QUESTION and "AttributeError" in logged[0][1][0]
     b, _ = _cleaning_agent(["```python\nclean = 5\nlog = []\n```"] * 4)
-    r2 = b.clean_data()
+    r2 = b.clean_data(mode="model")
     assert len(r2["try_errors"]) == 4 and all("DataFrame" in x for x in r2["try_errors"])
 
 
@@ -936,7 +936,7 @@ def test_run9_cleaning_that_converts_a_text_column_is_sent_back():
     a.df = pd.DataFrame({"city": ["Delhi", "Pune"] * 10, "Stipend": ["5000-8000 /month", "Unpaid"] * 10,
                          "posted": ["3 days ago", "Today"] * 10})
     a.df_raw, a.df_info = a.df.copy(), a.describe_df()
-    r = a.clean_data()
+    r = a.clean_data(mode="model")
     assert r["status"] == "OK", r
     assert "Leave 'Stipend' as text" in prompts[1], prompts[1][-600:]
     assert not pd.api.types.is_numeric_dtype(a.df["Stipend"]) and "Stipend_min" not in a.df.columns

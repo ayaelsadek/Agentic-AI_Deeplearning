@@ -176,13 +176,13 @@ def test_cleaning_mistakes_become_lessons_and_are_shown_next_time():
     bad = "```python\nclean = df.copy()\nclean['city'] = clean['city'].apply(lambda x: x.astype(str))\nlog = []\n```"
     a, _ = tdc._cleaning_agent([bad, tdc.GOOD_CLEAN])
     a.enable_lessons(store, model_notes=False)
-    c = a.clean_data()
+    c = a.clean_data(mode="model")
     out = a.finish_lessons(CLEAN_QUESTION, {"status": c["status"], "code": c.get("code")})
     (les,) = a.lessons.lessons.values()
     assert out["new"] and les["question"] == CLEAN_QUESTION and "AttributeError" in les["reason"] and les["fix"]
     b, prompts = tdc._cleaning_agent([tdc.GOOD_CLEAN])
     b.enable_lessons(store, model_notes=False)
-    b.clean_data()
+    b.clean_data(mode="model")
     assert "Lessons from earlier runs" in prompts[0] and "AttributeError" in prompts[0]
 
 
