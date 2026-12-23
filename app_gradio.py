@@ -260,6 +260,13 @@ def tables_view(a):
     # the join in use is shown in the pickers only when it was made on table A itself (not on a stacked block)
     direct = bool(joined) and plan.get("main") == main and joins[0]["left"] in multi_table.tidy(a.tables[main])[0].columns
     joined = joined if direct else None
+    unsure = [x for x in plan.get("doubtful") or [] if x["table"] in names and plan.get("main") == main]
+    if not joined and unsure:  # a join left out to be safe: ready in the pickers, one click to use it
+        u = unsure[0]
+        return (gr.update(visible=True, label=f"🔗 Tables ({len(names)})"),
+                f"**Tables:** {sizes}\n\n**Now used:**\n{how}",
+                gr.update(choices=names, value=main), gr.update(choices=[NO_TABLE] + names, value=u["table"])) \
+            + key_choices(a, main, u["table"], (u["left"], u["right"]))
     keys = key_choices(a, main, joined if direct else None, (joins[0]["left"], joins[0]["right"]) if direct else None)
     return (gr.update(visible=True, label=f"🔗 Tables ({len(names)})"),
             f"**Tables:** {sizes}\n\n**Now used:**\n{how}",

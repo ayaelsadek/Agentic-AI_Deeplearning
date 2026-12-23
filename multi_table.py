@@ -22,11 +22,11 @@ import re
 import pandas as pd
 
 import cleaning
+import column_words
 
 SOURCE_COL = "source"
 _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _WHOLE = re.compile(r"^-?\d+\.0+$")
-_ID_NAME = re.compile(r"(^|[\s_\-])(id|code|key|no|number|num|sku|ref)$|^(id|code|sku)([\s_\-]|$)", re.I)
 
 
 def _i(x) -> str:
@@ -81,33 +81,113 @@ def norm_keys(s: pd.Series) -> pd.Series:
     return t.mask(t.fillna("").eq(""))
 
 
-def _keyable(s: pd.Series) -> bool:
-    if pd.api.types.is_bool_dtype(s):
+# what a key column is about, so "Order ID" never joins "Customer ID" (English and Arabic, one meaning per group)
+_ENTITY = {
+    "order": ["order", "orders", "طلب", "طلبات", "طلبيه", "اوردر"],
+    "customer": ["customer", "customers", "client", "clients", "buyer", "عميل", "عملاء", "زبون", "مشتري"],
+    "product": ["product", "products", "item", "items", "sku", "article", "منتج", "منتجات", "صنف", "اصناف", "سلعه"],
+    "invoice": ["invoice", "invoices", "bill", "receipt", "فاتوره", "فواتير", "ايصال"],
+    "employee": ["employee", "employees", "staff", "emp", "موظف", "موظفين", "عامل"],
+    "store": ["store", "shop", "branch", "outlet", "فرع", "متجر", "محل", "معرض"],
+    "supplier": ["supplier", "vendor", "مورد", "موردين"],
+    "user": ["user", "users", "member", "account", "مستخدم", "عضو", "حساب"],
+    "category": ["category", "categories", "group", "type", "فئه", "تصنيف", "نوع", "مجموعه"],
+    "city": ["city", "town", "مدينه", "مدن"],
+    "region": ["region", "area", "state", "province", "منطقه", "محافظه", "اقليم"],
+    "country": ["country", "دوله", "بلد"],
+    "deal": ["deal", "transaction", "صفقه", "معامله"],
+    "property": ["property", "unit", "عقار", "وحده"],
+}
+_ENTITY_OF = {w: k for k, ws in _ENTITY.items() for w in ws}
+# words that say "this is a key/name", not what it is about
+_KEY_WORDS = {"id", "ids", "code", "no", "number", "num", "nbr", "key", "ref", "reference", "name", "#",
+              "رقم", "كود", "رمز", "معرف", "مرجع", "مرجعي", "اسم"}
+_ROLES = ("qty", "count", "price", "total", "unit", "money")  # a column whose name says one of these is a measure
+
+
+def _entity(col) -> str:
+    """'Product Code' -> 'product', 'رقم الطلب' -> 'order', 'Code' -> '' (no subject), 'prod_ref' -> 'prod'"""
+    words = []
+    for w in column_words.norm(col).split():
+        w = w[2:] if w.startswith("ال") and len(w) > 3 else w
+        if w and w not in _KEY_WORDS:
+            words.append(_ENTITY_OF.get(w, w))
+    known = [w for w in words if w in _ENTITY]
+    return known[0] if known else " ".join(words)
+
+
+def _same_subject(a, b) -> bool:
+    """two key names can be the same key: same subject, or one of them names no subject ('Code', 'رقم')"""
+    ea, eb = _entity(a), _entity(b)
+    if not ea or not eb or ea == eb:
+        return True
+    if ea in _ENTITY and eb in _ENTITY:
         return False
+    return ea.startswith(eb) or eb.startswith(ea) or ea[:4] == eb[:4]  # 'prod' / 'product'
+
+
+def key_kind(name, s: pd.Series):
+    """None when the column cannot be a join key, else "code" (text codes or names: P1, C001, Cairo), "number"
+    (whole numbers, also written as text or Arabic digits) or "date". A measure (quantity, price, amount, total,
+    any 'number of' column, by its English or Arabic name) is never a key, and neither are fractions or yes/no."""
+    if pd.api.types.is_bool_dtype(s) or any(column_words.says(r, name) for r in _ROLES):
+        return None
+    v = s.dropna()
+    if v.empty:
+        return None
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return "date"
     if pd.api.types.is_float_dtype(s):  # amounts are not keys; whole floats (ids read with a gap) are
-        v = s.dropna()
-        return len(v) > 0 and bool((v == v.round()).all())
-    return s.notna().any()
+        return "number" if bool((v == v.round()).all()) else None
+    if pd.api.types.is_numeric_dtype(s):
+        return "number"
+    t = norm_keys(v).dropna()
+    if t.str.fullmatch(r"-?\d+").mean() > 0.95:
+        return "number"
+    if t.str.fullmatch(r"-?\d+\.\d+").mean() > 0.5:
+        return None  # prices written as text
+    return "code"
+
+
+def _numbering(t: pd.Series) -> bool:
+    """the values are a plain count of rows: unique whole numbers with no gaps (1, 2, 3 ... n)"""
+    try:
+        n = pd.to_numeric(t, errors="raise").astype("int64")
+    except (ValueError, TypeError):
+        return False
+    return len(n) > 1 and n.is_unique and int(n.max() - n.min()) + 1 == len(n) and int(n.min()) <= 1
 
 
 def find_keys(left: pd.DataFrame, right: pd.DataFrame, top: int = 3) -> list:
     """column pairs (left column, right column) that look like the same key. Each: {"left", "right", "coverage"
-    (share of left's distinct keys found in right), "right_unique" (right has one row per key), "same_name"}.
-    Best first: right unique, then coverage, then the same name."""
+    (share of left's distinct keys found in right), "right_unique" (right has one row per key), "same_name",
+    "doubt" (None, or why the match may be a coincidence)}. Sure keys first, then right unique, coverage, same name.
+    Rules (English and Arabic names alike):
+      - neither column is a measure (key_kind): a quantity 1..5 is inside any running number
+      - both are the same kind of value (codes with codes, whole numbers with whole numbers)
+      - the names are about the same thing ("Order ID" never pairs with "Customer ID", رقم الطلب with رقم العميل)
+      - whole numbers pair only when both names say they are ids, or the names are the same
+      - doubtful: both sides only number their rows 1..n (two files that each count from 1 match by chance)"""
     found = []
-    rk = {c: norm_keys(right[c]) for c in right.columns if _keyable(right[c])}
+    kinds_r = {c: key_kind(c, right[c]) for c in right.columns}
+    rk = {c: norm_keys(right[c]).dropna() for c, k in kinds_r.items() if k}
     for lc in left.columns:
-        if not _keyable(left[lc]):
+        kl = key_kind(lc, left[lc])
+        if not kl:
             continue
         lv = norm_keys(left[lc]).dropna()
         lset = set(lv.unique())
         if not lset:
             continue
         for rc, rv in rk.items():
-            rv = rv.dropna()
-            if rv.empty:
+            if rv.empty or kinds_r[rc] != kl:
                 continue
-            same = _col_key(lc) == _col_key(rc)
+            same = _col_key(lc) == _col_key(rc) or column_words.norm(lc) == column_words.norm(rc)
+            if not same and not _same_subject(lc, rc):
+                continue
+            ids = column_words.says("id", lc) and column_words.says("id", rc)
+            if kl in ("number", "date") and not (same or ids):
+                continue
             rset = set(rv.unique())
             coverage = len(lset & rset) / len(lset)
             if coverage < 0.5 and not (same and coverage > 0):
@@ -116,13 +196,15 @@ def find_keys(left: pd.DataFrame, right: pd.DataFrame, top: int = 3) -> list:
             if len(rset) < 3 and not same:
                 continue
             unique = bool(rv.is_unique)
-            # two numeric columns with few values (ratings, quantities) are not keys unless named like one
-            if not same and not _ID_NAME.search(str(lc)) and not _ID_NAME.search(str(rc)) \
-                    and pd.api.types.is_numeric_dtype(left[lc]) and pd.api.types.is_numeric_dtype(right[rc]):
-                continue
+            doubt = None
+            if kl == "number" and _numbering(lv) and _numbering(rv):
+                cols = _i(lc) if same else f"{_i(lc)} and {_i(rc)}"
+                doubt = (f"both tables just number their rows 1, 2, 3... ({cols}), so the same number may not be "
+                         "the same record")
             found.append({"left": lc, "right": rc, "coverage": round(coverage, 3), "right_unique": unique,
-                          "same_name": same})
-    found.sort(key=lambda k: (k["right_unique"], k["coverage"] >= 0.8, k["same_name"], k["coverage"]), reverse=True)
+                          "same_name": same, "doubt": doubt})
+    found.sort(key=lambda k: (k["doubt"] is None, k["right_unique"], k["coverage"] >= 0.8, k["same_name"],
+                              k["coverage"]), reverse=True)
     return found[:top]
 
 
@@ -206,29 +288,27 @@ def combine(tables: dict) -> dict:
     groups = {}
     for n, d in tidy_tables.items():
         groups.setdefault(_shape_key(d), []).append(n)
-    blocks, stacked = {}, []
+    blocks, stacked_by = {}, {}
     for names in groups.values():
         if len(names) > 1 and tidy_tables[names[0]].shape[1] >= 2:
             label = " + ".join(names) if len(names) <= 3 else f"{names[0]} + {len(names) - 1} more"
             blocks[label] = stack({n: tidy_tables[n] for n in names})
-            stacked.append(names)
-            log.append(f"stacked {len(names)} tables with the same columns ({', '.join(map(_i, names))}): "
-                       f"{len(blocks[label]):,} rows; column '{_source_name(tidy_tables[names[0]])}' says which one "
-                       "each row came from")
+            stacked_by[label] = names
         else:
             for n in names:
                 blocks[n] = tidy_tables[n]
 
     # 2. join the rest onto the biggest block (the facts); small lookup tables join on a unique key
+    stacked_rows = {b: len(blocks[b]) for b in stacked_by}
     main_name = max(blocks, key=lambda k: len(blocks[k]))
-    df, joins, left_out = blocks.pop(main_name), [], []
+    df, joins, left_out, doubtful = blocks.pop(main_name), [], [], []
     pending = sorted(blocks, key=lambda k: -len(blocks[k]))
     progress = True
     while pending and progress:  # a table can join on a column another join brought in
         progress = False
         for n in list(pending):
             keys = [k for k in find_keys(df, blocks[n]) if k["right_unique"] and k["coverage"] >= 0.5]
-            if not keys:
+            if not keys or keys[0]["doubt"]:
                 continue
             k = keys[0]
             j = join(df, blocks[n], k["left"], k["right"], right_name=n)
@@ -240,14 +320,31 @@ def combine(tables: dict) -> dict:
             progress = True
     for n in pending:
         left_out.append(n)
-        log.append(f"'{_i(n)}' was not used: no column in it matches a column of the main table "
-                   "(pick it alone, or join it by hand)")
+        unsure = [k for k in find_keys(df, blocks[n]) if k["right_unique"] and k["coverage"] >= 0.5 and k["doubt"]]
+        if unsure:  # a match that may be chance is shown, never joined silently
+            k = unsure[0]
+            doubtful.append({"table": n, "left": k["left"], "right": k["right"], "reason": k["doubt"]})
+            log.append(f"'{_i(n)}' was NOT joined, to be safe: it matches on {_i(k['left'])} = {_i(k['right'])}, but "
+                       f"{k['doubt']}. If they really are the same records, pick the two tables below and click Use this")
+        else:
+            log.append(f"'{_i(n)}' was not used: no column in it matches a column of the main table "
+                       "(pick it alone, or join it by hand)")
+    # only the stacked groups that are in the result (a stacked group can be left out like any table)
+    used = {main_name} | {j["table"] for j in joins}
+    stacked = [stacked_by[b] for b in stacked_by if b in used]
+    log = [f"stacked {len(names)} tables with the same columns ({', '.join(map(_i, names))}): "
+           f"{stacked_rows[b]:,} rows; column '{_source_name(tidy_tables[names[0]])}' says which one each row came "
+           f"from" + ("" if b in used else " (this group was not used: see below)")
+           for b, names in stacked_by.items()] + log
+    if left_out:
+        log.insert(0, f"{len(left_out)} of the {len(blocks) + 1} tables {'does' if len(left_out) == 1 else 'do'} not connect to the main table and are left "
+                      "out (listed below). To analyse one of them instead, pick it as Table A")
     if joins or stacked:
         log.insert(0, f"main table: '{_i(main_name)}' ({len(df):,} rows after combining)")
     else:
         log.insert(0, f"used '{_i(main_name)}', the biggest table")
     return {"df": df, "log": log, "left_out": left_out, "joins": joins, "stacked": stacked, "tables": tidy_tables,
-            "main": main_name}
+            "main": main_name, "doubtful": doubtful}
 
 
 def only(tables: dict, name: str) -> dict:
@@ -266,5 +363,5 @@ def notes_for_model(plan: dict) -> list:
         out.append(f"The columns of '{j['table']}' were joined by {j['left']}; {j['unmatched']:,} rows had no match "
                    f"and are empty in those columns.")
     if plan.get("left_out"):
-        out.append("Not in the data (no key to join): " + ", ".join(plan["left_out"]) + ".")
+        out.append("Not in the data (not joined): " + ", ".join(plan["left_out"]) + ". Never answer about them.")
     return out

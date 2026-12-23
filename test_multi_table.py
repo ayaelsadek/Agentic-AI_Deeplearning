@@ -145,6 +145,8 @@ def test_agent_multi_sheet_and_choices():
     assert a.df.shape == (4, 3) and not a.steps
     a.use_tables("join", left="Jan", right="Products", left_key="Product Code", right_key="code")
     assert len(a.df) == 6 and a.table_plan["joins"][0]["unmatched"] == 1
+    a.use_tables("join", left="Jan", right="Products")  # keys found by themselves
+    assert a.table_plan["joins"][0]["left"] == "Product Code"
 
 
 def test_agent_two_files():
@@ -168,6 +170,91 @@ def test_agent_bad_file_clears_old_data():
     assert a.df is not None
     a.load_data(b"not an excel file", "excel")
     assert a.df is None
+
+
+# ---------- wrong joins found by the six sample files uploaded together (2026-12-23) ----------
+def _numbered(n, key="Order ID", **cols):
+    return pd.DataFrame({key: range(1, n + 1), **{k: v[:n] for k, v in cols.items()}})
+
+
+def test_a_quantity_never_joins_a_running_number():
+    """الكمية 1..5 was inside orders_en's Order ID 1..100 (coverage 100%): a measure is never a key, in any language"""
+    qty = [1, 2, 3, 4, 5] * 30
+    for name in ("الكمية", "Qty", "Quantity", "عدد القطع", "units", "Amount", "المبلغ", "Total", "سعر الوحدة"):
+        left = pd.DataFrame({name: qty, "code": ["P1"] * 150})
+        assert mt.find_keys(left, _numbered(100, other=list(range(100)))) == [], name
+
+
+def test_ids_about_different_things_never_pair():
+    """Order ID / Customer ID, رقم الطلب / رقم العميل, and across languages"""
+    for lc, rc in [("Customer ID", "Order ID"), ("رقم العميل", "رقم الطلب"), ("Customer ID", "رقم الطلب"),
+                   ("رقم المنتج", "Invoice No")]:
+        left = pd.DataFrame({lc: list(range(1, 21)) * 3})
+        right = pd.DataFrame({rc: range(1, 31), "x": range(30)})
+        assert mt.find_keys(left, right) == [], (lc, rc)
+
+
+def test_ids_about_the_same_thing_pair_across_languages():
+    left = pd.DataFrame({"Customer ID": [1, 2, 3, 2, 1, 4] * 5, "Amount": range(30)})
+    for rc in ("رقم العميل", "ID", "Customer No", "client_id", "كود"):
+        right = pd.DataFrame({rc: [1, 2, 3, 4, 5], "City": list("ABCDE")})
+        k = mt.find_keys(left, right)
+        assert k and k[0]["right"] == rc and k[0]["doubt"] is None, rc
+
+
+def test_two_files_that_each_number_rows_from_1_are_doubtful_and_not_joined():
+    """orders_ar's رقم الطلب 1..90 matched the stacked sheets' رقم الطلب 1..150 by chance"""
+    for key in ("رقم الطلب", "Order ID"):
+        big = _numbered(150, key, Amount=list(range(150)))
+        other = _numbered(90, key, City=["Cairo"] * 90)
+        plan = mt.combine({"sales": big, "orders": other})
+        assert len(plan["df"]) == 150 and "City" not in plan["df"].columns, key
+        assert plan["doubtful"][0]["table"] == "orders" and "orders" in plan["left_out"]
+        assert any("NOT joined" in x for x in plan["log"])
+    # the user can still join them by hand
+    j = mt.join(big, other, key, key, right_name="orders")
+    assert j["matched"] == 90
+
+
+def test_a_numbered_lookup_still_joins_a_repeated_id():
+    """customers numbered 1..20 ARE the targets of orders' Customer ID (repeats): not a coincidence"""
+    orders = pd.DataFrame({"ID": range(1, 101), "Customer ID": [1 + i % 20 for i in range(100)], "Amount": range(100)})
+    customers = pd.DataFrame({"ID": range(1, 21), "City": ["Giza"] * 20})
+    plan = mt.combine({"orders": orders, "customers": customers})
+    assert plan["joins"] and plan["joins"][0]["left"] == "Customer ID" and plan["df"]["City"].notna().all()
+
+
+def test_ids_written_as_text_or_arabic_digits_count_as_numbers():
+    s = pd.Series(["١", "٢", "3", "4"])
+    assert mt.key_kind("رقم العميل", s) == "number" and mt.key_kind("City", pd.Series(["Cairo", "Giza"])) == "code"
+    assert mt.key_kind("Qty", pd.Series(["1", "2"])) is None and mt.key_kind("السعر", pd.Series(["10.5", "3"])) is None
+
+
+def test_notes_never_name_a_stacked_group_that_was_left_out():
+    """the notes said the rows came from Jan + Feb while the last note said those were not in the data"""
+    ar = {m: pd.DataFrame({"رقم الطلب": range(1, 51), "كود المنتج": ["م1", "م2"] * 25, "الكمية": [1, 2] * 25})
+          for m in ("يناير", "فبراير", "مارس")}
+    en = {m: _orders(6) for m in ("Jan", "Feb")}
+    plan = mt.combine({**ar, **en, "المنتجات": pd.DataFrame({"الكود": ["م1", "م2", "م3"], "الفئة": ["أ", "ب", "ج"]})})
+    notes = " ".join(mt.notes_for_model(plan))
+    assert plan["stacked"] == [["يناير", "فبراير", "مارس"]] and "Jan" not in notes.split("Not in the data")[0]
+    assert "Jan + Feb" in plan["left_out"] and any("was not used: see below" in x for x in plan["log"])
+
+
+def test_six_unrelated_sample_files_uploaded_together():
+    """only the main table and its own lookup are used; nothing is joined by chance; the rest is named"""
+    a = _agent_or_skip()
+    if a is None:
+        return
+    S = "/mnt/project-files/agent/samples/multi_table/"
+    files = ["shop_sales_ar.xlsx", "shop_sales_en.xlsx", "orders_en.csv", "orders_ar.csv", "customers_en.xlsx",
+             "customers_ar.xlsx"]
+    if not all(os.path.exists(S + f) for f in files):
+        print("skipped: sample files not here")
+        return
+    a.load_files([(S + f, "csv" if f.endswith(".csv") else "excel", f.rsplit(".", 1)[0]) for f in files])
+    assert a.df.shape == (150, 8) and [j["table"] for j in a.table_plan["joins"]] == ["shop_sales_ar / المنتجات"]
+    assert {d["table"] for d in a.table_plan["doubtful"]} == {"orders_en", "orders_ar"}
 
 
 if __name__ == "__main__":
