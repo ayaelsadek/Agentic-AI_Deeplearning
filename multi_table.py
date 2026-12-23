@@ -29,6 +29,12 @@ _WHOLE = re.compile(r"^-?\d+\.0+$")
 _ID_NAME = re.compile(r"(^|[\s_\-])(id|code|key|no|number|num|sku|ref)$|^(id|code|sku)([\s_\-]|$)", re.I)
 
 
+def _i(x) -> str:
+    """a table, column or value name inside an English log line, wrapped in Unicode isolate marks (invisible), so an
+    Arabic name does not reorder the words around it on the page ("on رقم العميل = رقم العميل: 84 of 90 rows")"""
+    return "\u2068" + str(x) + "\u2069"
+
+
 # ---------- reading ----------
 def read_tables(source, kind: str, name: str = "data") -> dict:
     """kind "csv" or "excel". Excel: every sheet that has data, named by its sheet. CSV: one table named `name`."""
@@ -139,16 +145,17 @@ def join(left: pd.DataFrame, right: pd.DataFrame, lkey, rkey, right_name: str = 
     found = lk.isin(set(rk.dropna()))
     matched, unmatched = int(found.sum()), int((~found & lk.notna()).sum())
     examples = left.loc[~found & lk.notna(), lkey].astype(str).drop_duplicates().head(5).tolist()
-    log = [f"joined '{right_name}' on {lkey} = {rkey}: {matched:,} of {len(left):,} rows found a match"]
+    rn, lq, rq = _i(right_name), _i(lkey), _i(rkey)
+    log = [f"joined '{rn}' on {lq} = {rq}: {matched:,} of {len(left):,} rows found a match"]
     if unmatched:
-        log.append(f"{unmatched:,} rows have a {lkey} that '{right_name}' does not have (e.g. {', '.join(examples)}); "
-                   f"their '{right_name}' columns are empty")
+        log.append(f"{unmatched:,} rows have a {lq} that '{rn}' does not have (e.g. {', '.join(map(_i, examples))}); "
+                   f"their '{rn}' columns are empty")
     if lk.isna().any():
-        log.append(f"{int(lk.isna().sum()):,} rows have no {lkey}, so nothing was joined to them")
+        log.append(f"{int(lk.isna().sum()):,} rows have no {lq}, so nothing was joined to them")
     if dup:
-        log.append(f"'{right_name}' repeats {dup:,} {rkey} values, so rows were added: {len(left):,} -> {len(out):,}")
+        log.append(f"'{rn}' repeats {dup:,} {rq} values, so rows were added: {len(left):,} -> {len(out):,}")
     if clash:
-        log.append("renamed to keep both: " + ", ".join(f"{a} -> {b}" for a, b in clash.items()))
+        log.append("renamed to keep both: " + ", ".join(f"{_i(a)} -> {_i(b)}" for a, b in clash.items()))
     return {"df": out.reset_index(drop=True), "log": log, "matched": matched, "unmatched": unmatched,
             "unmatched_examples": examples, "rows_before": len(left), "rows_after": len(out), "duplicated_keys": dup}
 
@@ -182,7 +189,7 @@ def combine(tables: dict) -> dict:
     for n, d in tables.items():
         d, note = tidy(d)
         if note:
-            log.append(f"'{n}': {note}")
+            log.append(f"'{_i(n)}': {note}")
         if not _empty(d):
             tidy_tables[n] = d
     if not tidy_tables:
@@ -192,7 +199,7 @@ def combine(tables: dict) -> dict:
         n, d = next(iter(tidy_tables.items()))
         others = [x for x in tables if x != n]
         if others:
-            log.append(f"used '{n}'; {', '.join(repr(x) for x in others)} had no data")
+            log.append(f"used '{_i(n)}'; {', '.join(repr(_i(x)) for x in others)} had no data")
         return {"df": d, "log": log, "left_out": [], "joins": [], "stacked": [], "tables": tidy_tables}
 
     # 1. stack the tables that share their columns (2+ columns, so one-column notes do not stack by chance)
@@ -205,7 +212,7 @@ def combine(tables: dict) -> dict:
             label = " + ".join(names) if len(names) <= 3 else f"{names[0]} + {len(names) - 1} more"
             blocks[label] = stack({n: tidy_tables[n] for n in names})
             stacked.append(names)
-            log.append(f"stacked {len(names)} tables with the same columns ({', '.join(names)}): "
+            log.append(f"stacked {len(names)} tables with the same columns ({', '.join(map(_i, names))}): "
                        f"{len(blocks[label]):,} rows; column '{_source_name(tidy_tables[names[0]])}' says which one "
                        "each row came from")
         else:
@@ -233,19 +240,19 @@ def combine(tables: dict) -> dict:
             progress = True
     for n in pending:
         left_out.append(n)
-        log.append(f"'{n}' was not used: no column in it matches a column of the main table "
+        log.append(f"'{_i(n)}' was not used: no column in it matches a column of the main table "
                    "(pick it alone, or join it by hand)")
     if joins or stacked:
-        log.insert(0, f"main table: '{main_name}' ({len(df):,} rows after combining)")
+        log.insert(0, f"main table: '{_i(main_name)}' ({len(df):,} rows after combining)")
     else:
-        log.insert(0, f"used '{main_name}', the biggest table")
+        log.insert(0, f"used '{_i(main_name)}', the biggest table")
     return {"df": df, "log": log, "left_out": left_out, "joins": joins, "stacked": stacked, "tables": tidy_tables,
             "main": main_name}
 
 
 def only(tables: dict, name: str) -> dict:
     d = tables[name]
-    return {"df": d, "log": [f"used only '{name}'"], "left_out": [n for n in tables if n != name], "joins": [],
+    return {"df": d, "log": [f"used only '{_i(name)}'"], "left_out": [n for n in tables if n != name], "joins": [],
             "stacked": [], "tables": tables, "main": name}
 
 
