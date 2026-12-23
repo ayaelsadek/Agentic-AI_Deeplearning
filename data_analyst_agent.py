@@ -25,6 +25,7 @@ from contextlib import contextmanager
 import multi_table
 import privacy
 import sales_columns
+from column_words import norm as name_norm, says as name_says
 import sales_pack
 
 from llm_router import (CHAINS, PROVIDERS, LinkFailed, ModelUnavailable, QuotaUsed, MAX_TRIES_PER_CALL, as_link, call_compatible,
@@ -37,7 +38,7 @@ load_dotenv()
 
 # the agent, answer_checks.py and helpers.py change together: an old copy of one of them silently turns
 # checks off (demo run 2 on 2026-11-16: the bar chart and wording checks never fired). Say so loudly.
-CHECKS_VERSION = "2026-12-22.4"
+CHECKS_VERSION = "2026-12-23.1"
 SHORT_WAIT = 10        # a Groq per-minute limit with a longer wait: skip the model, the next one answers now
 MAX_SHORT_WAIT = 120   # every model busy for at most this long: wait for the first one instead of stopping
 MAX_WAIT_ROUNDS = 2
@@ -984,6 +985,11 @@ ISSUES = {
     "off_question": ("The result may not measure exactly what was asked: say what it does measure.",
                      "the result may not measure what was asked",
                      "قد لا تقيس النتيجة ما سُئل عنه"),
+    # set by the agent, never by the reviewer: a price that may be per one item or for the whole row (sa01)
+    "price_reading": ("The data does not show whether the price is per one item or for the whole row: say which "
+                      "reading the total used and that it would be different under the other one.",
+                      "the data does not show whether the price is per item or for the whole row",
+                      "البيانات لا تبيّن هل السعر للوحدة الواحدة أم للصف كله"),
 }
 _ISSUE_OF = [("answers_question", False, "off_question"), ("denominator_ok", False, "base_differs"),
              ("n_present", False, "group_without_n"), ("unasked_filter", True, "unasked_filter")]
@@ -1837,15 +1843,17 @@ class DataAnalystAgent:
                                  f"(normal for a customer, order or product). For 'how many', count distinct values "
                                  f"(nunique), not rows." if distinct < filled else "."))
             # zeros / negatives in money columns are usually data-entry errors
-            if pd.api.types.is_numeric_dtype(df[col]) and re.search(r"cost|price|revenue|amount|sales|profit", name) \
+            if pd.api.types.is_numeric_dtype(df[col]) and (re.search(r"cost|price|revenue|amount|sales|profit", name) or name_says("money", col)) \
                     and not looks_like_id:
                 zeros, neg = int((df[col] == 0).sum()), int((df[col] < 0).sum())
-                if zeros and "profit" not in name:
+                can_be_negative = re.search(r"profit|\bbalance\b|\bnet\b|\bchange|ربح|ارباح|صافي|رصيد|تغير", name_norm(col))
+                if zeros and not can_be_negative:
                     issues.append(f"'{col}' has {zeros} zero values, probably missing data; exclude or fix them before averages.")
-                if neg and "profit" not in name:
+                if neg and not can_be_negative:
                     issues.append(f"'{col}' has {neg} negative values; check them.")
             if pd.api.types.is_numeric_dtype(df[col]) and not looks_like_id and \
-                    re.search(r"quantit|qty|units|pieces|items|volume|count|sold", name):
+                    (re.search(r"quantit|qty|units|pieces|items|volume|count|sold", name) or name_says("qty", col)
+                     or name_says("count", col) or re.search(r"مباع|حجم", name_norm(col))):
                 neg = df[col] < 0
                 if neg.any():
                     why = ""
@@ -2908,7 +2916,23 @@ other values are, plural, e.g. cities>"}}]}}
         self.check_s = getattr(self, "check_s", 0) + time.time() - t0
         return verdict
 
+    def price_unclear(self, code: str) -> bool:
+        """the code adds up a price that may be per one item or for the whole row (answer_checks.price_kind 'unclear')"""
+        from answer_checks import price_total_used
+        info = getattr(self, "price_info", None) or {}
+        return info.get("kind") == "unclear" and price_total_used(code, info)  # a mean price is the same either way
+
     def confidence_check(self, question: str, code: str, output: str, attempts: int):
+        """the self-check, then fixed limits the reviewer cannot see: a price reading the data does not prove
+        lowers 'high' to 'medium' and is named as an issue, so the answer states it (sa01)"""
+        code, output, attempts, v = self._confidence_check(question, code, output, attempts)
+        if v is not None and self.price_unclear(code):
+            v = {**v, "issues": list(dict.fromkeys(list(v.get("issues") or []) + ["price_reading"]))}
+            if v["confidence"] == "high":
+                v["confidence"] = "medium"
+        return code, output, attempts, v
+
+    def _confidence_check(self, question: str, code: str, output: str, attempts: int):
         """the self-check step: high/medium/unknown pass on; low gets ONE fix retry with the reviewer's
         hint (kept only if its verdict is not worse). Returns (code, output, attempts, verdict)."""
         if not self.self_check:
@@ -2996,7 +3020,8 @@ other values are, plural, e.g. cities>"}}]}}
         must say and must never say, plus internal key names such as few_rows). A failing explanation
         is rewritten ONCE with the problems listed; the version with fewer problems is kept.
         Returns (explanation, problems still left)."""
-        from answer_checks import (_as_struct, allowed_names, check_leaked_keys, check_names, find_comparisons,
+        from answer_checks import (_as_struct, allowed_names, check_leaked_keys, check_multiplication_said, check_names,
+                                   find_comparisons,
                                    left_out_lines, method_summary, money_unit, render_result, wording_checks)
         cols = list(self.df.columns) if self.df is not None else []
         rows = len(self.df) if self.df is not None else None
@@ -3014,7 +3039,7 @@ other values are, plural, e.g. cities>"}}]}}
 
         def problems_of(text):
             ans = {**draft, "explanation": text}
-            return (wording_checks(ans, rows) + check_leaked_keys(ans, cols)
+            return (wording_checks(ans, rows) + check_leaked_keys(ans, cols) + check_multiplication_said(ans, cols)
                     + (check_names(ans, allowed) if names else []))  # no data loaded: no list to check against
 
         language = self.answer_language(question)
@@ -3039,6 +3064,14 @@ other values are, plural, e.g. cities>"}}]}}
             from answer_checks import share_base_lines, partial_lines, forecast_lines
             facts += share_base_lines(struct, len(self.df) if self.df is not None else None)
             facts += partial_lines(struct) + forecast_lines(struct)
+        if not cannot:  # a total made by multiplying two columns is said, never hidden (sa01)
+            from answer_checks import multiply_lines
+            facts += multiply_lines(code, cols)
+            info = getattr(self, "price_info", None) or {}
+            if self.price_unclear(code) and not any("multiplies" in f for f in facts):
+                facts.append(f"'{info['price']}' was added up as the amount of the whole row, never multiplied by "
+                             f"'{info['qty']}': nothing in the data shows it is the price of one. Say this reading in "
+                             f"one sentence.")
         if facts:  # fixed facts from the result's structure: the model only puts them into words
             system += ("\n## Must be said (facts only: one sentence each, plain words, numbers as written here; name kinds of "
                        "values in plain words, e.g. \"unpaid internships\"; they are real values, not unreadable ones)\n- "

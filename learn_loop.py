@@ -190,7 +190,9 @@ def detect_grain(df: pd.DataFrame) -> list:
         if _ID.search(str(c)) and 0.05 * n < df[c].nunique() < 0.95 * n:
             facts.append({"kind": "repeated_id", "column": str(c),
                           "detail": f"{df[c].nunique():,} distinct `{c}` over {n:,} rows", "counts": {}, "examples": []})
-    qty = [c for c in df.columns if _QTY.search(str(c)) and pd.api.types.is_numeric_dtype(df[c])]
+    from column_words import says  # English or Arabic names (الكمية, عدد العقارات)
+    qty = [c for c in df.columns if (_QTY.search(str(c)) or says("qty", c) or says("count", c))
+           and pd.api.types.is_numeric_dtype(df[c])]
     items = [c for c in df.columns if _is_text(df[c]) and 2 < df[c].nunique() < 0.2 * n
              and _money(df[c]).notna().mean() < 0.5]  # a price column with few values is not an item
     for q in qty[:1]:

@@ -1570,7 +1570,7 @@ def test_chipotle_line_total_price():
     assert price_hints('result = df["UnitPrice"].sum()', unit)
     assert price_hints('d["r"] = d["Quantity"] * d["UnitPrice"]\nresult = d["r"].sum()', unit) == []
     few = price_kind(_chipotle(30))
-    assert few["kind"] == "unclear" and "unclear" in price_note(few)
+    assert few["kind"] == "unclear" and "Never multiply" in price_note(few)
     assert price_kind(pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})) is None
 
 
@@ -2084,6 +2084,107 @@ def test_a_change_in_percent_may_be_negative():
     from answer_checks import check_impossible_percent as check
     assert check({"result": "{'growth_%': -12.5, 'change_pct': 150}"}) == []
     assert check({"result": "{'share_%': -3}"}) and check({"result": "{'churn_rate': 120}"})
+
+
+def _deals(n=120, arabic=True):
+    """made-up property deals: the price is the WHOLE deal's price, the count is properties in the deal"""
+    rng = np.random.default_rng(7)
+    d = pd.DataFrame({"deal": [f"D{i}" for i in range(n)], "city": rng.choice(["North", "South", "East"], n),
+                      "price": rng.integers(100_000, 900_000, n), "count": rng.choice([1, 1, 2, 4], n)})
+    names = {"deal": "رقم الصفقة", "city": "المدينة", "price": "السعر", "count": "عدد العقارات"} if arabic else \
+        {"deal": "deal_id", "city": "city", "price": "price", "count": "number_of_properties"}
+    return d.rename(columns=names)
+
+
+def test_column_words_read_arabic_and_english_names():
+    """one shared word list: the same role in Arabic and English, and the words that rule a role out"""
+    from column_words import says
+    for col in ["quantity", "Qty", "الكمية", "كمية", "عدد القطع"]:
+        assert says("qty", col), col
+    for col in ["number_of_rooms", "visitsNumber", "عدد العقارات", "عدد الغرف"]:
+        assert says("count", col) and not says("qty", col) and not says("id", col), col
+    for col in ["unit_price", "UnitPrice", "price_per_unit", "سعر الوحدة", "سعر المتر"]:
+        assert says("unit", col) and says("price", col), col
+    for col in ["السعر", "المبلغ", "القيمة", "MonthlyCharges"]:
+        assert says("price", col) and not says("unit", col), col
+    for col in ["order_id", "customerID", "رقم الطلب", "رقم العميل", "كود المنتج"]:
+        assert says("id", col), col
+    for col in ["المنتج", "اسم المنتج", "الصنف", "item_name", "Description"]:
+        assert says("item", col), col
+    assert not says("price", "total_qty") and not says("price", "عدد العقارات") and not says("money", "نسبة الخصم")
+    assert not says("id", "PhoneService") and not says("qty", "سعر الكمية")
+
+
+def test_a_deal_price_is_never_multiplied_by_a_count():
+    """Saudi sa01, Arabic and English: price x count of properties counted each deal several times. Nothing shows the
+    price is per one, so the note says sum it, a multiplying code is sent back, and a summing code passes"""
+    from answer_checks import price_kind, price_note, price_hints, price_total_used
+    for arabic in (True, False):
+        d = _deals(arabic=arabic)
+        P, Q = d.columns[2], d.columns[3]
+        info = price_kind(d)
+        assert info and info["kind"] == "unclear" and info["price"] == P and info["qty"] == Q, info
+        assert "Never multiply" in price_note(info) and "sum" in price_note(info)
+        bad = f'd = df.copy()\nd["t"] = d["{P}"] * d["{Q}"]\nresult = {{"total": d["t"].sum()}}'
+        assert price_hints(bad, info) and price_total_used(bad, info)
+        good = f'result = {{"total": df["{P}"].sum()}}'
+        assert price_hints(good, info) == [] and price_total_used(good, info)
+        assert not price_total_used(f'result = df.groupby("{d.columns[1]}")["{P}"].mean()', info)  # same both ways
+
+
+def test_a_real_shop_still_multiplies_in_both_languages():
+    """the other side: a price per item (proved by the data, or said by the name) is still multiplied"""
+    from answer_checks import price_kind, price_hints, quantity_info
+    rng = np.random.default_rng(3)
+    n = 200
+    shop = pd.DataFrame({"item": rng.choice(list("ABCDE"), n), "quantity": rng.choice([1, 1, 2, 3], n)})
+    shop["price"] = shop["item"].map(dict(zip("ABCDE", [2, 3, 5, 7, 11])))
+    ar = shop.rename(columns={"item": "المنتج", "quantity": "الكمية", "price": "السعر"})
+    for d in (shop, ar):
+        info = price_kind(d)
+        assert info["kind"] == "unit", info
+        assert price_hints(f'result = df["{d.columns[2]}"].sum()', info)  # one-item prices summed alone
+        assert quantity_info(d)["col"] == d.columns[1]
+    lines = ar.copy()
+    lines["السعر"] = lines["السعر"] * lines["الكمية"]
+    assert price_kind(lines)["kind"] == "line_total"
+    named = shop.drop(columns="item").rename(columns={"price": "unit_price"})
+    assert price_kind(named)["kind"] == "unit" and price_kind(named.rename(columns={"unit_price": "سعر الوحدة",
+                                                                                     "quantity": "الكمية"}))["kind"] == "unit"
+
+
+def test_a_multiplication_is_said_in_the_explanation():
+    """a total made by multiplying two columns must be said, in English or Arabic; x 100 for a percent is not one"""
+    from answer_checks import check_multiplication_said, multiplied_columns, multiply_lines
+    cols = ["السعر", "الكمية", "المدينة"]
+    code = 'd["t"] = d["السعر"] * d["الكمية"]\nresult = {"total": d["t"].sum()}'
+    assert multiplied_columns(code, cols) == [("السعر", "الكمية")] and multiply_lines(code, cols)
+    assert check_multiplication_said({"code": code, "explanation": "**Answer:** the total is 5,000."}, cols)
+    assert not check_multiplication_said({"code": code, "explanation": "**الإجابة:** الإجمالي هو السعر مضروبًا في الكمية."}, cols)
+    assert not check_multiplication_said({"code": code, "explanation": "**Answer:** price x quantity, summed: 5,000."}, cols)
+    assert multiplied_columns('d["p"] = d["السعر"] * 100\nresult = d["p"].mean()', cols) == []
+    assert multiplied_columns('result = d["السعر"].sum()', cols) == []
+
+
+def test_an_unclear_price_total_lowers_confidence_and_is_said():
+    """the agent side of sa01: a summed price the data cannot prove lowers high to medium and names the reading"""
+    import data_analyst_agent as daa
+    from answer_checks import price_kind
+    a = daa.DataAnalystAgent(api_key="test-no-calls", language="English")
+    a.df = _deals(arabic=True)
+    a.price_info = price_kind(a.df)
+    a.self_check = True
+    a.run_self_check = lambda q, c, o: {"confidence": "high", "issues": [], "reason": "ok", "fix_hint": ""}
+    code = 'result = {"total": df["السعر"].sum()}'
+    _, _, _, v = a.confidence_check("ما إجمالي قيمة الصفقات؟", code, "{'total': 1}", 0)
+    assert v["confidence"] == "medium" and "price_reading" in v["issues"], v
+    _, _, _, v = a.confidence_check("متوسط السعر لكل مدينة", 'result = df.groupby("المدينة")["السعر"].mean()', "x", 0)
+    assert v["confidence"] == "high" and "price_reading" not in v.get("issues", []), v
+    seen = []
+    a.last_struct = {"total": 1}
+    a.generate = lambda system, user, temperature=0.3: seen.append(system) or "**Answer:** the total is 1."
+    a.explain_with_check("Total deal value?", code, "{'total': 1}", {"confidence": "medium", "issues": ["price_reading"]})
+    assert "amount of the whole row" in seen[0] and "per one item or for the whole row" in seen[0]
 
 
 if __name__ == "__main__":

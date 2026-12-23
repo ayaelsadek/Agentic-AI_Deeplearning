@@ -16,7 +16,7 @@ import re
 
 import pandas as pd
 
-VERSION = "2026-12-22.4"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
+VERSION = "2026-12-23.1"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
 
 CHART_LINE = re.compile(r"^تم حفظ الرسم في .*$", re.MULTILINE)  # the app's own "chart saved" line
 
@@ -1976,9 +1976,25 @@ def share_base_lines(struct, total_rows: int = None) -> list:
 
 
 # ================== a price that already includes the quantity (Chipotle cp01, 2026-12-07) ==================
-_QTY = re.compile(r"quantit|qty|units|pieces", re.I)
-_PRICE = re.compile(r"price|amount|cost|total|revenue|sales|value", re.I)
-_ITEM = re.compile(r"item|product|name|description|sku|stock|menu|title|article", re.I)
+# Column names are read in English AND Arabic (column_words): Saudi sa01 multiplied السعر (the whole deal's
+# price) by عدد العقارات (properties in the deal) because these checks only knew "price" and "quantity".
+from column_words import says as _says
+
+
+def _is_qty(c) -> bool:
+    return _says("qty", c)
+
+
+def _is_count(c) -> bool:  # any "number of" column: protects a price from being multiplied, never "the quantity"
+    return _says("qty", c) or _says("count", c)
+
+
+def _is_price(c) -> bool:
+    return _says("price", c) or _says("total", c) or _says("unit", c)
+
+
+def _is_item(c) -> bool:
+    return _says("item", c) or bool(re.search(r"\bname\b|\btitle\b|^اسم\b", str(c), re.I))
 
 
 def _money(s: pd.Series) -> pd.Series:
@@ -1992,21 +2008,35 @@ def price_kind(df: pd.DataFrame, tol: float = 0.15, min_lines: int = 20) -> dict
     The usual one-item price of each item = its median price on quantity == 1 lines. On quantity > 1 lines a
     price near quantity x that is a line total; a price near that itself is a unit price. The majority decides.
     None when the data has no quantity + price pair."""
-    cols = [str(c) for c in df.columns]
-    qty = next((c for c in cols if _QTY.search(c) and pd.api.types.is_numeric_dtype(df[c])), None)
+    cols = [c for c in df.columns]
+    num = lambda c: pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
+    # a real quantity first; else any "number of" column (عدد العقارات, number_of_rooms): a price next to it may
+    # or may not be per one of them, and multiplying without proof is the sa01 mistake
+    qty = next((c for c in cols if _is_qty(c) and num(c)), None) or \
+        next((c for c in cols if _is_count(c) and num(c) and not _is_price(c)), None)
     if qty is None:
         return None
-    prices = [c for c in cols if c != qty and _PRICE.search(c) and _money(df[c]).notna().mean() > 0.8]
-    prices.sort(key=lambda c: "price" not in c.lower())
+    prices = [c for c in cols if c != qty and _is_price(c) and not _is_count(c) and _money(df[c]).notna().mean() > 0.8]
+    prices.sort(key=lambda c: (not _says("price", c), _says("total", c)))
     if not prices:
         return None
     price = prices[0]
-    item = next((c for c in cols if c not in (qty, price) and _ITEM.search(c) and not pd.api.types.is_numeric_dtype(df[c])
+    item = next((c for c in cols if c not in (qty, price) and _is_item(c) and not num(c)
                  and 2 <= df[c].nunique() <= max(len(df) // 2, 2)), None)
-    info = {"price": price, "qty": qty, "item": item, "kind": "unclear", "n_checked": 0, "n_total": 0, "n_unit": 0}
+    info = {"price": str(price), "qty": str(qty), "item": None if item is None else str(item), "kind": "unclear",
+            "n_checked": 0, "n_total": 0, "n_unit": 0, "qty_is_count": not _is_qty(qty)}
     q, p = pd.to_numeric(df[qty], errors="coerce"), _money(df[price])
+    if not ((q > 1) & p.notna()).any():
+        return None  # never more than one per row: nothing to multiply
     if item is None:
-        info["why"] = "no item column to learn the one-item price from"
+        # the name may still say it: "unit price", "سعر الوحدة" = one item; "line total", "الاجمالي" = the row
+        if _says("unit", price):
+            info.update(kind="unit", by_name=True)
+        elif _says("total", price) and not _says("price", price):
+            info.update(kind="line_total", by_name=True)
+        else:
+            info["why"] = (f"no item column to learn the one-item price from, and '{qty}' counts things on the row"
+                           if info["qty_is_count"] else "no item column to learn the one-item price from")
         return info
     unit = p[q == 1].groupby(df.loc[q == 1, item]).median()
     many = (q > 1) & p.notna() & (p > 0)
@@ -2032,6 +2062,11 @@ def price_kind(df: pd.DataFrame, tol: float = 0.15, min_lines: int = 20) -> dict
 def price_note(info: dict) -> str:
     """the data note for the code writer (and the page)"""
     P, Q = info["price"], info["qty"]
+    if info.get("by_name"):
+        if info["kind"] == "unit":
+            return (f"'{P}' is the price of ONE (its name says so): a total = '{Q}' x '{P}', summed; say in the answer "
+                    f"that the total multiplies '{P}' by '{Q}'.")
+        return (f"'{P}' is the amount of the whole row (its name says so): a total = the sum of '{P}', never x '{Q}'.")
     if info["kind"] == "line_total":
         return (f"'{P}' is a LINE total (the quantity is already included): on {info['n_total']:,} of "
                 f"{info['n_checked']:,} lines with '{Q}' > 1, '{P}' is about '{Q}' x the usual one-item price. Revenue "
@@ -2039,8 +2074,10 @@ def price_note(info: dict) -> str:
     if info["kind"] == "unit":
         return (f"'{P}' is the price of ONE item: on {info['n_unit']:,} of {info['n_checked']:,} lines with '{Q}' > 1 it "
                 f"equals the one-item price. Revenue = '{Q}' x '{P}', summed; never the sum of '{P}' alone.")
-    return (f"It is unclear whether '{P}' is a line total (quantity included) or the price of one item "
-            f"({info.get('why', 'no clear majority')}). Say in the answer which reading you used.")
+    return (f"Nothing in the data shows that '{P}' is the price of ONE of '{Q}' ({info.get('why', 'no clear majority')}): "
+            f"it may be the amount of the whole row. Never multiply '{P}' by '{Q}' on your own: a total = the sum of "
+            f"'{P}'. Say in the answer that '{P}' was taken as the whole row's amount, and that the total would be "
+            f"different if it were per one. Only if the question says '{P}' is per one, multiply, and say so.")
 
 
 def _derived(code: str, col: str) -> set:
@@ -2055,22 +2092,80 @@ def _derived(code: str, col: str) -> set:
     return names
 
 
+_MULT = re.compile(r"(?<![*])\*(?![*=])|\.mul\(|\.multiply\(|\.prod\(|np\.multiply\(")
+
+
+def multiplied_columns(code: str, cols) -> list:
+    """[(a, b)]: two data columns the code multiplies (on one line, or through names built from them). The
+    explanation must say so (a total made by multiplying is a claim about the data: sa01)"""
+    if not code or not _MULT.search(code):
+        return []
+    lines = [l.split("#")[0] for l in code.splitlines()]
+    used = [str(c) for c in cols if re.search(r"['\"]" + re.escape(str(c)) + r"['\"]", code)]
+    names = {c: _derived(code, c) for c in used}
+    ref = lambda line, ns: any(re.search(r"['\"]" + re.escape(n) + r"['\"]|\b" + re.escape(n) + r"\b", line) for n in ns)
+    out = []
+    for i, a in enumerate(used):
+        for b in used[i + 1:]:
+            if any(_MULT.search(l) and ref(l, names[a]) and ref(l, names[b]) and not re.search(r"\*\s*100\b", l)
+                   for l in lines) and (a, b) not in out:
+                out.append((a, b))
+    return out[:3]
+
+
+def multiply_lines(code: str, cols) -> list:
+    """facts for the explainer: each multiplication of two data columns"""
+    return [f"The total multiplies `{a}` by `{b}` on each row before adding up: say this in one sentence, in plain "
+            f"words (e.g. \"the total is {a} x {b}, summed over the rows\")." for a, b in multiplied_columns(code, cols)]
+
+
+_SAYS_MULT = re.compile(r"multipl|\btimes\b|×|(?<=\s)[x*](?=\s)|\bproduct of\b|ضرب|مضروب|في عدد", re.I)
+
+
+def check_multiplication_said(answer: dict, cols) -> list:
+    """the code multiplied two data columns but the explanation never says so"""
+    pairs = multiplied_columns(answer.get("code") or "", cols)
+    text = answer.get("explanation") or ""
+    if not pairs or not text.strip() or _SAYS_MULT.search(text):
+        return []
+    a, b = pairs[0]
+    return [f"multiply_unsaid: the result multiplies `{a}` by `{b}`; say so in one sentence (the reader must know the "
+            f"total is {a} x {b}, not the sum of one column)"]
+
+
+def price_total_used(code: str, info: dict) -> bool:
+    """the code adds up (or multiplies) the price column: only then does 'per one or per row' change the answer.
+    An average or a median price per group is the same under both readings."""
+    if not info or not code or not re.search(r"['\"]" + re.escape(info["price"]) + r"['\"]", code):
+        return False
+    names, qnames = _derived(code, info["price"]), _derived(code, info["qty"])
+    ref = lambda line, ns: any(re.search(r"['\"]" + re.escape(n) + r"['\"]|\b" + re.escape(n) + r"\b", line) for n in ns)
+    lines = [l.split("#")[0] for l in code.splitlines()]
+    return any(ref(l, names) and (re.search(r"\.sum\(|\bsum\(|['\"]sum['\"]|\.cumsum\(", l)
+                                  or (_MULT.search(l) and ref(l, qnames))) for l in lines)
+
+
 def price_hints(code: str, info: dict) -> list:
     """after the run: a line total multiplied by the quantity (double counting), or one-item prices summed
     without the quantity. One retry with the data note."""
-    if not info or info.get("kind") not in ("line_total", "unit") or not code:
+    if not info or info.get("kind") not in ("line_total", "unit", "unclear") or not code:
         return []
     P, Q = info["price"], info["qty"]
     if not re.search(r"['\"]" + re.escape(P) + r"['\"]", code):
         return []
-    names = _derived(code, P)
-    ref = lambda line: any(re.search(r"['\"]" + re.escape(n) + r"['\"]|\b" + re.escape(n) + r"\b", line) for n in names)
-    qref = re.compile(r"['\"]" + re.escape(Q) + r"['\"]")
-    mult = [l for l in code.splitlines() if "*" in l and qref.search(l) and ref(l)]
+    names, qnames = _derived(code, P), _derived(code, Q)
+    ref = lambda line, ns: any(re.search(r"['\"]" + re.escape(n) + r"['\"]|\b" + re.escape(n) + r"\b", line) for n in ns)
+    mult = [l for l in code.splitlines() if _MULT.search(l) and ref(l, qnames) and ref(l, names)]
+    if info["kind"] == "unclear":
+        if mult:  # sa01: السعر x عدد العقارات = 111 billion; the sum of السعر = 70.6 billion
+            return [f"Nothing in the data shows that '{P}' is the price of ONE of '{Q}'; it may be the amount of the "
+                    f"whole row, and multiplying would count it '{Q}' times. Use the sum of '{P}' unless the question "
+                    f"says '{P}' is per one, and say in the answer which reading you used."]
+        return []
     if info["kind"] == "line_total" and mult:
         return [f"'{P}' is already the LINE total (quantity included): do not multiply it by '{Q}' (that counts "
                 f"those lines twice). Revenue = the sum of '{P}'; one item's price = '{P}' / '{Q}'."]
-    if info["kind"] == "unit" and not mult and any(ref(l) and ".sum(" in l for l in code.splitlines()):
+    if info["kind"] == "unit" and not mult and any(ref(l, names) and ".sum(" in l for l in code.splitlines()):
         return [f"'{P}' is the price of ONE item: revenue = '{Q}' x '{P}', then summed (summing '{P}' alone "
                 f"ignores the quantity)."]
     return []
@@ -2108,8 +2203,8 @@ def column_roles(d: pd.DataFrame, rows: int = 5000) -> dict:
         low = name.lower()
         filled = s[~is_missing(s)] if len(s) else s
         unique = bool(len(filled)) and filled.nunique() == len(filled) and len(filled) == len(s)
-        idname = bool(_ID_NAME.search(name) or _ID_NAME_LOW.search(low))
-        countname = bool(_COUNT_NAME.search(name))
+        countname = bool(_COUNT_NAME.search(name)) or _says("count", name)  # English or Arabic (عدد الغرف)
+        idname = bool(_ID_NAME.search(name) or _ID_NAME_LOW.search(low)) or (_says("id", name) and not countname)
         r = {"unique": unique}
         if pd.api.types.is_datetime64_any_dtype(s):
             r.update(role="date", why="dates", sure=True)
@@ -2189,7 +2284,7 @@ def quantity_info(d: pd.DataFrame) -> dict:
     """the quantity column when some rows hold 2+ items: {"col", "multi_rows", "rows", "items"}; {} otherwise"""
     for c in d.columns:
         s = d[c]
-        if not _QTY_COL.search(str(c)) or not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+        if not (_QTY_COL.search(str(c)) or _is_qty(c)) or not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
             continue
         v = s.dropna()
         if v.empty or not (v == v.round()).all():
