@@ -2041,6 +2041,51 @@ def test_items_not_rows_when_a_row_holds_several():
     assert daa._same_problems(units_hints(q, rows_code, a.qty_info), units_hints(q, rows_code, a.qty_info)) == []
 
 
+def _shop(n: int = 60) -> pd.DataFrame:
+    """made-up shop lines: European prices with a decimal comma"""
+    return pd.DataFrame({"ticket": [1000 + i // 2 for i in range(n)], "Quantity": [1, 2, 1, 3] * (n // 4),
+                         "unit_price": [f"{p},{c:02d} €" for p, c in zip([0, 1, 2, 12] * (n // 4), [90, 20, 5, 50] * (n // 4))]})
+
+
+def test_decimal_comma_is_read_per_column():
+    """bakery-like prices '0,90 €': read from the whole column; '1,200' alone stays twelve hundred"""
+    import data_analyst_agent as daa
+    import helpers
+    assert helpers.to_number(pd.Series(["0,90 €", "€1,20", "1.234,50 €", "12,5%"])).tolist() == [0.9, 1.2, 1234.5, 12.5]
+    assert helpers.to_number(pd.Series(["1,200", "10,000", "5"])).tolist() == [1200, 10000, 5]
+    assert helpers.to_number(pd.Series(["1,234.50", "2,000"])).tolist() == [1234.5, 2000]
+    a = daa.DataAnalystAgent(api_key="test-no-calls", language="English")
+    a.df = _shop()
+    notes = "\n".join(a.find_data_issues())
+    assert "'unit_price' holds numbers stored as text (0 values cannot be converted), written with a DECIMAL COMMA" in notes
+    assert "never replace the comma by hand" in notes
+
+
+def test_a_count_used_as_a_column_is_sent_back():
+    """bakery-like bk09: parse_check(...)['converted'] (a count) became the price of every row"""
+    import data_analyst_agent as daa
+    from answer_checks import helper_hints, zero_match_hints
+    a = daa.DataAnalystAgent(api_key="test-no-calls", language="English")
+    a.df = _shop()
+    code = ('d = df.copy()\npc = parse_check(d["unit_price"], to_number(d["unit_price"]))\n'
+            'd["unit_price_num"] = pc["converted"]\nresult = {"revenue": float((d["Quantity"] * d["unit_price_num"]).sum())}')
+    assert any("returns COUNTS" in h for h in helper_hints(code, a.df))
+    c, out, err = a.execute_code("```python\n" + code + "\n```")
+    assert err is None
+    hints = zero_match_hints(a.last_warnings)
+    assert any(h.startswith("`unit_price_num` (made from `unit_price`) is 60 on every row") for h in hints), a.last_warnings
+    good = 'd = df.copy()\nd["unit_price_num"] = to_number(d["unit_price"])\nresult = {"n": 1}'
+    a.execute_code("```python\n" + good + "\n```")
+    assert not any("ConstantColumn" in w for w in a.last_warnings)
+    assert not any("returns COUNTS" in h for h in helper_hints(good, a.df))
+
+
+def test_a_change_in_percent_may_be_negative():
+    from answer_checks import check_impossible_percent as check
+    assert check({"result": "{'growth_%': -12.5, 'change_pct': 150}"}) == []
+    assert check({"result": "{'share_%': -3}"}) and check({"result": "{'churn_rate': 120}"})
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

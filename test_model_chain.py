@@ -333,6 +333,36 @@ def test_all_models_busy_for_a_short_while_waits_then_answers():
 
 
 @_own_env
+def test_a_missing_model_does_not_cancel_a_short_wait():
+    """bakery bk07: Groq at its per-minute limit (16 s) and an OpenRouter model that does not exist (404): the agent
+    waits for Groq instead of giving up, and the missing model is skipped from then on"""
+    a = _agent({})
+    a.chains["code"] = ["groq:m1", "openrouter:gone/x:free"]
+    state = {"busy": True}
+
+    def call_link(link, system, user, temperature=0.3):
+        if link.startswith("openrouter"):
+            raise ModelUnavailable("404 no such model")
+        if state["busy"]:
+            raise QuotaUsed("rate limit", 16)
+        return f"answer from {link}"
+    a.call_link = call_link
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        state["busy"] = False
+        a.exhausted.clear()
+    real_sleep, time.sleep = time.sleep, fake_sleep
+    try:
+        with a.using("code"):
+            assert a.generate("s", "u") == "answer from groq:m1"
+    finally:
+        time.sleep = real_sleep
+    assert len(slept) == 1 and 15 <= slept[0] <= 20 and "openrouter:gone/x:free" in a.unavailable
+
+
+@_own_env
 def test_long_limits_still_stop_honestly():
     a = _agent({link: "quota" for link in []})
     a.call_link = lambda *x, **k: (_ for _ in ()).throw(QuotaUsed("daily limit used up", 3600))
