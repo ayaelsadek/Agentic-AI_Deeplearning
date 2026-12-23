@@ -15,6 +15,7 @@ from agent_graph import ask_graph, build_graph
 from data_analyst_agent import MIN_STEPS_FOR_REPORT, DataAnalystAgent
 from report_html import CHART_MARK, build_html_report
 import anon_log
+import multi_table
 from usage_limits import DAILY_LIMIT, USER_LIMIT, Quota
 try:  # agent_memory needs chromadb; without it memory is simply off, and the page must still start
     from agent_memory import SIGN_IN_NUDGE
@@ -193,6 +194,8 @@ HELP = {  # who does what: one line under each action
     "clean": "Fixed, tested code trims spaces, merges values that differ only by letter case and converts number "
              "and date columns. No model call, so it is free. Doubtful fixes (repeated rows, placeholders, possible "
              "typos) are listed as suggestions: tick or untick them and apply. You can undo it.",
+    "tables": "Every sheet of an Excel file is read. Tables with the same columns are stacked; a smaller table "
+              "(products, customers...) is joined to the main one by a matching key column. You can change it.",
     "ask": "The agent writes Python for your question, runs it in a sandbox, checks the result (fixed rules + a "
            "reviewer model), then explains it in plain words. Every number comes from the code.",
     "log": "Every answer is added here. Tick the ones the report should use.",
@@ -236,21 +239,95 @@ def refresh(s):
             clean_file,
             gr.update(choices=[(("⭐ " if x["recommended"] else "") + x["text"][:220], x["id"]) for x in sugs],
                       value=[x["id"] for x in sugs if x.get("applied")], visible=bool(sugs)),
-            gr.update(visible=bool(sugs)))
+            gr.update(visible=bool(sugs))) + tables_view(a)
 
 
-def load_file(file, s):
-    a = agent_of(s)
-    if file is None:
-        return s, [], ""
-    path = file if isinstance(file, str) else file.name
-    msg = a.load_data(path, "csv" if path.lower().endswith(".csv") else "excel")
+NO_TABLE = "(none: use table A alone)"
+
+
+def tables_view(a):
+    """the 🔗 Tables box: shown when the upload held 2+ tables (sheets or files): how they were combined, and
+    the pickers to use one table alone or join two by hand"""
+    names = a.table_names() if hasattr(a, "table_names") else []
+    plan = getattr(a, "table_plan", None) or {}
+    if len(names) < 2:
+        return (gr.update(visible=False), "", gr.update(), gr.update(), gr.update(), gr.update())
+    sizes = ", ".join(f"{n} ({len(d):,} rows)" for n, d in a.tables.items())
+    how = "\n".join(f"- {x}" for x in plan.get("log") or []) if a.df is not None else ""
+    main = plan.get("main") if plan.get("main") in names else names[0]
+    joins = plan.get("joins") or []
+    joined = joins[0]["table"] if joins and joins[0]["table"] in names else None
+    # the join in use is shown in the pickers only when it was made on table A itself (not on a stacked block)
+    direct = bool(joined) and plan.get("main") == main and joins[0]["left"] in multi_table.tidy(a.tables[main])[0].columns
+    joined = joined if direct else None
+    keys = key_choices(a, main, joined if direct else None, (joins[0]["left"], joins[0]["right"]) if direct else None)
+    return (gr.update(visible=True, label=f"🔗 Tables ({len(names)})"),
+            f"**Tables:** {sizes}\n\n**Now used:**\n{how}",
+            gr.update(choices=names, value=main),
+            gr.update(choices=[NO_TABLE] + names, value=joined or NO_TABLE)) + keys
+
+
+def too_big(a):
+    """the free Space's limit, checked after every load or new way of combining tables"""
     if a.df is not None and (len(a.df) > MAX_ROWS or a.df.shape[1] > MAX_COLUMNS):
         rows, cols = a.df.shape
         a.df = None  # too big for the free Space: every question would be slow and could run out of memory
-        return s, [], (f"❌ This file has {rows:,} rows and {cols} columns. The limit here is {MAX_ROWS:,} rows and "
-                       f"{MAX_COLUMNS} columns. Upload a sample or a filtered copy.")
+        return (f"❌ This data has {rows:,} rows and {cols} columns. The limit here is {MAX_ROWS:,} rows and "
+                f"{MAX_COLUMNS} columns. Upload a sample or a filtered copy.")
+    return ""
+
+
+def load_file(files, s):
+    """one or more files; every sheet of an Excel file is read (multi_table.py combines them)"""
+    a = agent_of(s)
+    if not files:
+        return s, [], ""
+    files = files if isinstance(files, list) else [files]
+    paths = [f if isinstance(f, str) else f.name for f in files]
+    msg = a.load_files([(p, "csv" if p.lower().endswith(".csv") else "excel", multi_table.file_name(p))
+                        for p in paths])
+    big = too_big(a)
+    if big:
+        return s, [], big
     return s, [], ("" if a.df is not None else f"❌ {msg}")  # new data: no old answers
+
+
+def table_keys(ta, tb, s):
+    return key_choices(agent_of(s), ta, tb)
+
+
+def key_choices(a, ta, tb, picked=None):
+    """the key columns of the two picked tables: `picked` (left, right) when given, else the best matching pair"""
+    tables = getattr(a, "tables", None) or {}
+    if ta not in tables:
+        return gr.update(choices=[], value=None), gr.update(choices=[], value=None)
+    l = multi_table.tidy(tables[ta])[0]
+    if tb not in tables or tb == ta:
+        return gr.update(choices=list(map(str, l.columns)), value=None), gr.update(choices=[], value=None)
+    r = multi_table.tidy(tables[tb])[0]
+    k = [{"left": picked[0], "right": picked[1]}] if picked else multi_table.find_keys(l, r)
+    return (gr.update(choices=list(map(str, l.columns)), value=str(k[0]["left"]) if k else None),
+            gr.update(choices=list(map(str, r.columns)), value=str(k[0]["right"]) if k else None))
+
+
+def use_tables(how, ta, tb, ka, kb, s):
+    """the user's pick: "auto", or table A alone, or A joined with B on the picked keys"""
+    a = agent_of(s)
+    if not a.table_names():
+        return s, gr.update(), "Load data first."
+    try:
+        if how == "auto":
+            a.use_tables("auto")
+        elif not tb or tb == NO_TABLE or tb == ta:
+            a.use_tables("only", left=ta)
+        else:
+            if not ka or not kb:
+                return s, gr.update(), "❌ Pick the key column of both tables."
+            cols = lambda n: {str(c): c for c in multi_table.tidy(a.tables[n])[0].columns}
+            a.use_tables("join", left=ta, right=tb, left_key=cols(ta)[ka], right_key=cols(tb)[kb])
+    except Exception as e:
+        return s, gr.update(), f"❌ {e}"
+    return s, [], too_big(a)  # new table: answers made on the old one are no longer valid
 
 
 def load_demo(s):
@@ -518,14 +595,26 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
                             info="Auto answers in the language of your question.")
 
             gr.Markdown("### 1. Data", elem_classes="step-title")
-            upload = gr.UploadButton("📂 Upload a CSV or Excel file", file_types=[".csv", ".xlsx", ".xls"],
-                                     file_count="single", variant="secondary", size="md")
-            gr.Markdown("One table per file (.csv, .xlsx or .xls), with the column names in the first row, "
-                        f"up to {MAX_FILE_MB} MB and {MAX_ROWS:,} rows. " + HELP["data"], elem_classes="help")
+            upload = gr.UploadButton("📂 Upload CSV or Excel files", file_types=[".csv", ".xlsx", ".xls"],
+                                     file_count="multiple", variant="secondary", size="md")
+            gr.Markdown("One or more files (.csv, .xlsx or .xls), up to "
+                        f"{MAX_FILE_MB} MB each and {MAX_ROWS:,} rows. " + HELP["data"] + " " + HELP["tables"],
+                        elem_classes="help")
             demo_btn = gr.Button("👀 Try it on sample data (free)", size="sm", visible=os.path.exists(DEMO_FILE))
             data_busy = gr.HTML(busy_html("Loading the data…"), visible=False)
             info = gr.Markdown("No data loaded yet.")
             data_msg = gr.Markdown()
+            with gr.Accordion("🔗 Tables", open=True, visible=False) as tables_acc:
+                tables_md = gr.Markdown()
+                with gr.Row():
+                    tbl_a = gr.Dropdown([], label="Table A (the main one)")
+                    tbl_b = gr.Dropdown([], label="Join with table B")
+                with gr.Row():
+                    key_a = gr.Dropdown([], label="Key column in A")
+                    key_b = gr.Dropdown([], label="Key column in B")
+                with gr.Row():
+                    tables_btn = gr.Button("Use this", size="sm")
+                    auto_btn = gr.Button("Combine automatically", size="sm")
             clean_btn = gr.Button("🧹 Clean data", variant="primary", visible=False)
             undo_btn = gr.Button("↩️ Undo cleaning", size="sm", visible=False)
             sugg = gr.CheckboxGroup(choices=[], label="Suggested fixes (ticked = applied, ⭐ = recommended)",
@@ -613,7 +702,8 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
                         rep_file = gr.File(label="Report with charts (.html)")
 
     VIEW = [info, clean_btn, undo_btn, issues_acc, issues, log, log_empty, empty, main, preview_acc, preview,
-            clean_acc, clean_log, clean_summary, clean_code, clean_file, sugg, apply_btn]
+            clean_acc, clean_log, clean_summary, clean_code, clean_file, sugg, apply_btn,
+            tables_acc, tables_md, tbl_a, tbl_b, key_a, key_b]
     demo.load(new_session, None, [s], **PRIVATE) \
         .then(sign_in_hf if OAUTH_ON else sign_in, [s], [s, mem_status, share_btn, clear_btn], **PRIVATE) \
         .then(refresh, [s], VIEW, **PRIVATE) \
@@ -632,6 +722,12 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
         for f, i, o in after:
             e = e.then(f, i, o, **PRIVATE)
     busy(upload.upload, load_file, [upload, s], [s, cards, data_msg], data_busy, (refresh, [s], VIEW))
+    for picker in (tbl_a.input, tbl_b.input):
+        picker(table_keys, [tbl_a, tbl_b, s], [key_a, key_b], **PRIVATE)
+    busy(tables_btn.click, lambda ta, tb, ka, kb, s: use_tables("pick", ta, tb, ka, kb, s),
+         [tbl_a, tbl_b, key_a, key_b, s], [s, cards, data_msg], data_busy, (refresh, [s], VIEW))
+    busy(auto_btn.click, lambda s: use_tables("auto", None, None, None, None, s), [s], [s, cards, data_msg],
+         data_busy, (refresh, [s], VIEW))
     busy(demo_btn.click, load_demo, [s], [s, cards, data_msg], data_busy, (refresh, [s], VIEW))
     busy(clean_btn.click, clean, [s], [s, cards, data_msg], data_busy, (refresh, [s], VIEW),
          (key_status, [s], [status]))
