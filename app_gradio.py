@@ -250,9 +250,17 @@ def tables_view(a):
     the pickers to use one table alone or join two by hand"""
     names = a.table_names() if hasattr(a, "table_names") else []
     plan = getattr(a, "table_plan", None) or {}
-    if len(names) < 2:
-        return (gr.update(visible=False), "", gr.update(), gr.update(), gr.update(), gr.update())
-    sizes = ", ".join(f"{multi_table._i(n)} ({len(d):,} rows)" for n, d in a.tables.items())
+    files = getattr(a, "files", None) or []
+    if len(getattr(a, "tables", None) or {}) < 2:
+        return (gr.update(visible=False), gr.update(visible=False), "", gr.update(), gr.update(), gr.update(),
+                gr.update())
+    picked = getattr(a, "picked_files", None)
+    # one checkbox per file (no sheets: a file with 12 monthly sheets is still one line); hidden for one file
+    box = gr.update(visible=len(files) > 1, value=list(range(len(files))) if picked is None else picked,
+                    choices=[(f"{f['name']} ({f['sheets']} sheets, {f['rows']:,} rows)" if f["sheets"] > 1
+                              else f"{f['name']} ({f['rows']:,} rows)", i) for i, f in enumerate(files)])
+    head = (gr.update(visible=True, label=f"🔗 Tables ({len(names)})"), box)
+    sizes = ", ".join(f"{multi_table._i(n)} ({len(d):,} rows)" for n, d in a.tables_in_use().items())
     how = "\n".join(f"- {x}" for x in plan.get("log") or []) if a.df is not None else ""
     main = plan.get("main") if plan.get("main") in names else names[0]
     joins = plan.get("joins") or []
@@ -263,15 +271,13 @@ def tables_view(a):
     unsure = [x for x in plan.get("doubtful") or [] if x["table"] in names and plan.get("main") == main]
     if not joined and unsure:  # a join left out to be safe: ready in the pickers, one click to use it
         u = unsure[0]
-        return (gr.update(visible=True, label=f"🔗 Tables ({len(names)})"),
-                f"**Tables:** {sizes}\n\n**Now used:**\n{how}",
-                gr.update(choices=names, value=main), gr.update(choices=[NO_TABLE] + names, value=u["table"])) \
+        return head + (f"**Tables:** {sizes}\n\n**Now used:**\n{how}",
+                       gr.update(choices=names, value=main), gr.update(choices=[NO_TABLE] + names, value=u["table"])) \
             + key_choices(a, main, u["table"], (u["left"], u["right"]))
     keys = key_choices(a, main, joined if direct else None, (joins[0]["left"], joins[0]["right"]) if direct else None)
-    return (gr.update(visible=True, label=f"🔗 Tables ({len(names)})"),
-            f"**Tables:** {sizes}\n\n**Now used:**\n{how}",
-            gr.update(choices=names, value=main),
-            gr.update(choices=[NO_TABLE] + names, value=joined or NO_TABLE)) + keys
+    return head + (f"**Tables:** {sizes}\n\n**Now used:**\n{how}",
+                   gr.update(choices=names, value=main),
+                   gr.update(choices=[NO_TABLE] + names, value=joined or NO_TABLE)) + keys
 
 
 def too_big(a):
@@ -305,16 +311,28 @@ def table_keys(ta, tb, s):
 
 def key_choices(a, ta, tb, picked=None):
     """the key columns of the two picked tables: `picked` (left, right) when given, else the best matching pair"""
-    tables = getattr(a, "tables", None) or {}
+    tables = a.tables_in_use() if hasattr(a, "tables_in_use") else {}
     if ta not in tables:
         return gr.update(choices=[], value=None), gr.update(choices=[], value=None)
     l = multi_table.tidy(tables[ta])[0]
     if tb not in tables or tb == ta:
-        return gr.update(choices=list(map(str, l.columns)), value=None), gr.update(choices=[], value=None)
+        return gr.update(choices=multi_table.key_order(l), value=None), gr.update(choices=[], value=None)
     r = multi_table.tidy(tables[tb])[0]
     k = [{"left": picked[0], "right": picked[1]}] if picked else multi_table.find_keys(l, r)
-    return (gr.update(choices=list(map(str, l.columns)), value=str(k[0]["left"]) if k else None),
-            gr.update(choices=list(map(str, r.columns)), value=str(k[0]["right"]) if k else None))
+    return (gr.update(choices=multi_table.key_order(l), value=str(k[0]["left"]) if k else None),
+            gr.update(choices=multi_table.key_order(r), value=str(k[0]["right"]) if k else None))
+
+
+def use_files(picked, s):
+    """the file checklist: combine again from the ticked files only"""
+    a = agent_of(s)
+    if not getattr(a, "tables", None):
+        return s, gr.update(), "Load data first."
+    try:
+        a.use_tables("auto", files=list(picked or []))
+    except Exception as e:
+        return s, gr.update(), f"❌ {e}"
+    return s, [], too_big(a)
 
 
 def use_tables(how, ta, tb, ka, kb, s):
@@ -330,7 +348,7 @@ def use_tables(how, ta, tb, ka, kb, s):
         else:
             if not ka or not kb:
                 return s, gr.update(), "❌ Pick the key column of both tables."
-            cols = lambda n: {str(c): c for c in multi_table.tidy(a.tables[n])[0].columns}
+            cols = lambda n: {str(c): c for c in multi_table.tidy(a.tables_in_use()[n])[0].columns}
             a.use_tables("join", left=ta, right=tb, left_key=cols(ta)[ka], right_key=cols(tb)[kb])
     except Exception as e:
         return s, gr.update(), f"❌ {e}"
@@ -612,6 +630,9 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
             info = gr.Markdown("No data loaded yet.")
             data_msg = gr.Markdown()
             with gr.Accordion("🔗 Tables", open=True, visible=False) as tables_acc:
+                files_box = gr.CheckboxGroup([], label="Files to use", visible=False,
+                                             info="Untick a file to leave it out. Table A and B below offer only "
+                                                  "the ticked files.")
                 tables_md = gr.Markdown()
                 with gr.Row():
                     tbl_a = gr.Dropdown([], label="Table A (the main one)")
@@ -710,7 +731,7 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
 
     VIEW = [info, clean_btn, undo_btn, issues_acc, issues, log, log_empty, empty, main, preview_acc, preview,
             clean_acc, clean_log, clean_summary, clean_code, clean_file, sugg, apply_btn,
-            tables_acc, tables_md, tbl_a, tbl_b, key_a, key_b]
+            tables_acc, files_box, tables_md, tbl_a, tbl_b, key_a, key_b]
     demo.load(new_session, None, [s], **PRIVATE) \
         .then(sign_in_hf if OAUTH_ON else sign_in, [s], [s, mem_status, share_btn, clear_btn], **PRIVATE) \
         .then(refresh, [s], VIEW, **PRIVATE) \
@@ -729,6 +750,7 @@ with gr.Blocks(title="Owlyst · data analyst agent", fill_width=True) as demo:
         for f, i, o in after:
             e = e.then(f, i, o, **PRIVATE)
     busy(upload.upload, load_file, [upload, s], [s, cards, data_msg], data_busy, (refresh, [s], VIEW))
+    busy(files_box.input, use_files, [files_box, s], [s, cards, data_msg], data_busy, (refresh, [s], VIEW))
     for picker in (tbl_a.input, tbl_b.input):
         picker(table_keys, [tbl_a, tbl_b, s], [key_a, key_b], **PRIVATE)
     busy(tables_btn.click, lambda ta, tb, ka, kb, s: use_tables("pick", ta, tb, ka, kb, s),

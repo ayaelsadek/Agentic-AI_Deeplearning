@@ -257,6 +257,46 @@ def test_six_unrelated_sample_files_uploaded_together():
     assert {d["table"] for d in a.table_plan["doubtful"]} == {"orders_en", "orders_ar"}
 
 
+# ---------- the file checklist (2026-12-23) ----------
+def test_key_order_puts_likely_keys_first():
+    d = pd.DataFrame({"Qty": [1, 2], "City": ["a", "b"], "Note": ["x", "y"], "رقم العميل": [1, 2], "Price": [1.5, 2.5]})
+    order = mt.key_order(d)
+    assert order[0] == "رقم العميل" and order[-1] == "Price" and order.index("City") < order.index("Qty")
+
+
+def test_agent_file_checklist_uses_only_ticked_files():
+    a = _agent_or_skip()
+    if a is None:
+        return
+    with tempfile.TemporaryDirectory() as d:
+        # two files with the SAME sheet names: each table must still know its own file
+        p1, p2, p3 = (os.path.join(d, n) for n in ("shop.xlsx", "shop2.xlsx", "products.csv"))
+        for p, start in ((p1, 1), (p2, 500)):
+            with open(p, "wb") as f:
+                f.write(_xlsx({"Jan": _orders(6, start=start), "Feb": _orders(4, start=start + 50)}))
+        PRODUCTS.to_csv(p3, index=False)
+        a.load_files([(p1, "excel", "shop"), (p2, "excel", "shop2"), (p3, "csv", "products")])
+        assert [f["name"] for f in a.files] == ["shop.xlsx", "shop2.xlsx", "products.csv"]
+        assert a.files[0]["sheets"] == 2 and a.files[0]["rows"] == 10
+        assert len(a.df) == 20 and "Product name" in a.df.columns  # 4 sheets stacked + products joined
+        a.use_tables("auto", files=[0, 2])
+        assert len(a.df) == 10 and set(a.df["source"]) == {"shop / Jan", "shop / Feb"}
+        assert a.table_names() == ["shop / Jan", "shop / Feb", "products"]
+        try:
+            a.use_tables("join", left="shop2 / Jan", right="products")
+            raise AssertionError("a table of an unticked file was used")
+        except ValueError:
+            pass
+        try:
+            a.use_tables("auto", files=[])
+            raise AssertionError("no file ticked")
+        except ValueError:
+            pass
+        assert a.picked_files == [0, 2] and len(a.df) == 10  # the last pick stays
+        a.use_tables("only", left="products", files=[2])
+        assert a.df.shape == (4, 3)
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

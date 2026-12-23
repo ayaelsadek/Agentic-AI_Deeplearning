@@ -1423,9 +1423,10 @@ class DataAnalystAgent:
         use_tables() can pick another way."""
         self.steps = []  # new data: earlier results belong to another dataset
         self.tables, self.table_plan = {}, None
+        self.files, self.table_file, self.picked_files = [], {}, None
         try:
             ids, tables = [], {}
-            for source, file_type, name in files:
+            for fi, (source, file_type, name) in enumerate(files):
                 if isinstance(source, (bytes, bytearray)):
                     ids.append("upload:" + hashlib.md5(source).hexdigest())
                 else:
@@ -1442,6 +1443,10 @@ class DataAnalystAgent:
                     while label in tables:
                         label += "'"
                     tables[label] = d
+                    self.table_file[label] = fi  # by position: two files can have the same name or sheet names
+                shown = os.path.basename(source) if isinstance(source, str) else name
+                self.files.append({"name": shown, "tables": [t for t, f in self.table_file.items() if f == fi],
+                                   "rows": sum(len(d) for d in read.values()), "sheets": len(read)})
             self.data_source = ids[0] if len(ids) == 1 else "files:" + "|".join(ids)
             self.tables = tables
             if len(tables) == 1:
@@ -1451,14 +1456,25 @@ class DataAnalystAgent:
             self.df = None  # the earlier data is gone too, so no answer can come from the wrong file
             return f"خطأ في تحميل الداتا: {str(e)}"
 
-    def use_tables(self, how: str = "auto", left: str = None, right: str = None, left_key=None, right_key=None):
+    def use_tables(self, how: str = "auto", left: str = None, right: str = None, left_key=None, right_key=None,
+                   files: list = None):
         """how the tables of the last load become the one table the agent works on:
         "auto" = multi_table.combine (stack same columns, join the rest on a found key); "only" = the table `left`
         alone; "join" = `left` joined with `right` on left_key = right_key (the user's pick). Earlier answers
-        and cleaning are dropped, like a new load."""
-        tables = getattr(self, "tables", None) or {}
-        if not tables:
+        and cleaning are dropped, like a new load.
+        files = the positions of the files to use (the page's file checklist); None = the last pick (all at first).
+        Tables from the other files are not used and not offered."""
+        if not getattr(self, "tables", None):
             raise ValueError("No tables loaded.")
+        if files is not None:
+            picked = sorted({int(f) for f in files})
+            if not picked:
+                raise ValueError("Tick at least one file.")  # the last pick stays as it was
+            self.picked_files = picked
+        tables = self.tables_in_use()
+        for n in (left, right):
+            if n is not None and n not in tables:
+                raise ValueError(f"'{n}' is not in the ticked files.")
         if how == "auto":
             plan = multi_table.combine(tables)
         elif how == "only":
@@ -1484,7 +1500,16 @@ class DataAnalystAgent:
         return self._set_data(plan["df"])
 
     def table_names(self) -> list:
-        return list(getattr(self, "tables", None) or {})
+        """the tables of the ticked files (all of them when nothing was unticked)"""
+        return list(self.tables_in_use())
+
+    def tables_in_use(self) -> dict:
+        tables = getattr(self, "tables", None) or {}
+        picked = getattr(self, "picked_files", None)
+        if picked is None:
+            return dict(tables)
+        where = getattr(self, "table_file", {}) or {}
+        return {n: d for n, d in tables.items() if where.get(n, 0) in picked}
 
     def _set_data(self, df: pd.DataFrame) -> str:
         self.df = df.reset_index(drop=True)
