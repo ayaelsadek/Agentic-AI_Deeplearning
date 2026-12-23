@@ -158,6 +158,15 @@ def _numbering(t: pd.Series) -> bool:
     return len(n) > 1 and n.is_unique and int(n.max() - n.min()) + 1 == len(n) and int(n.min()) <= 1
 
 
+def key_order(d: pd.DataFrame) -> list:
+    """column names for a key picker, likely keys first: id names (English or Arabic), then other codes or
+    whole numbers, then the rest (measures last), so a table with 100 columns shows its keys at the top"""
+    def rank(c):
+        k = key_kind(c, d[c])
+        return 0 if k and column_words.says("id", c) else 1 if k == "code" else 2 if k else 3
+    return [str(c) for c in sorted(d.columns, key=lambda c: (rank(c), list(d.columns).index(c)))]
+
+
 def find_keys(left: pd.DataFrame, right: pd.DataFrame, top: int = 3) -> list:
     """column pairs (left column, right column) that look like the same key. Each: {"left", "right", "coverage"
     (share of left's distinct keys found in right), "right_unique" (right has one row per key), "same_name",
