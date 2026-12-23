@@ -252,7 +252,7 @@ def tables_view(a):
     plan = getattr(a, "table_plan", None) or {}
     if len(names) < 2:
         return (gr.update(visible=False), "", gr.update(), gr.update(), gr.update(), gr.update())
-    sizes = ", ".join(f"{n} ({len(d):,} rows)" for n, d in a.tables.items())
+    sizes = ", ".join(f"{multi_table._i(n)} ({len(d):,} rows)" for n, d in a.tables.items())
     how = "\n".join(f"- {x}" for x in plan.get("log") or []) if a.df is not None else ""
     main = plan.get("main") if plan.get("main") in names else names[0]
     joins = plan.get("joins") or []

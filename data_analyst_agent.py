@@ -1465,7 +1465,7 @@ class DataAnalystAgent:
                     raise ValueError(f"No column of '{right}' matches a column of '{left}'. Pick the key columns.")
                 left_key, right_key = keys[0]["left"], keys[0]["right"]
             j = multi_table.join(l, r, left_key, right_key, right_name=right)
-            plan = {"df": j["df"], "log": [f"main table: '{left}'"] + j["log"], "stacked": [], "main": left,
+            plan = {"df": j["df"], "log": [f"main table: '{multi_table._i(left)}'"] + j["log"], "stacked": [], "main": left,
                     "joins": [{"table": right, "left": left_key, "right": right_key, "matched": j["matched"],
                                "unmatched": j["unmatched"]}],
                     "left_out": [n for n in tables if n not in (left, right)]}

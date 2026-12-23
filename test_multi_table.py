@@ -60,6 +60,14 @@ def test_join_keeps_every_left_row_and_reports_misses():
     assert any("P9" in x for x in j["log"])
 
 
+def test_join_log_isolates_arabic_names():
+    """an Arabic column name between English words reordered the line on the page (bidi): names are isolated"""
+    l = pd.DataFrame({"رقم العميل": ["ع1", "ع2", "ع9"], "المبلغ": [1, 2, 3]})
+    r = pd.DataFrame({"رقم العميل": ["ع1", "ع2"], "المدينة": ["القاهرة", "الجيزة"]})
+    line = mt.join(l, r, "رقم العميل", "رقم العميل", right_name="العملاء")["log"][0]
+    assert "\u2068رقم العميل\u2069 = \u2068رقم العميل\u2069" in line and "'\u2068العملاء\u2069'" in line
+
+
 def test_join_says_when_rows_multiply():
     right = pd.DataFrame({"code": ["P1", "P1", "P2", "P3"], "store": ["a", "b", "a", "a"]})
     j = mt.join(_orders(), right, "Product Code", "code")
