@@ -12,11 +12,12 @@
 # spellings (أ/ا, ى/ي, ة/ه), names rewritten by cleaning, and Arabic chart labels drawn broken.
 #
 # Each check returns a list of short problem strings; [] means OK.
+import math
 import re
 
 import pandas as pd
 
-VERSION = "2026-12-23.1"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
+VERSION = "2026-12-23.2"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
 
 CHART_LINE = re.compile(r"^تم حفظ الرسم في .*$", re.MULTILINE)  # the app's own "chart saved" line
 
@@ -2314,3 +2315,156 @@ def units_hints(question: str, code: str, info: dict) -> list:
     return [f"`{c}`: one row can hold several items ({info['multi_rows']:,} rows hold 2 or more). The code counted rows; "
             f"a count or share of items uses d['{c}'].sum() (share = items with X / all items of that kind). If rows "
             f"(order lines) are really meant, use d['{c}'] anyway to show both numbers, and say which one answers."]
+
+
+# ================== a statistic called by another statistic's name (Saudi sa01 re-run, 2026-12-23) ==================
+# The result said 'median': 453750 and the explanation wrote "متوسط القيمة 453,750" (the average is ~1,195,000).
+# Every number the explanation names as an average / median / total / minimum / maximum / count is compared with
+# the label it has in the result, in English and Arabic. A number is judged only when every place it appears in
+# the result has a known statistic label (453750 under 'median' only); the same value under two labels (mean ==
+# median, min == max) passes with either name. Words inside `backticks` (column names) are never read as names.
+_SN_KEY = [  # a result key -> the statistic it holds (key words, normalised by column_words.norm)
+    ("median", r"median|\bp50\b|\bq2\b|وسيط"),
+    ("mean", r"\bmean|\bavg\b|average|متوسط|معدل"),
+    ("min", r"\bmin\b|minimum|lowest|smallest|اقل|ادني"),
+    ("max", r"\bmax\b|maximum|highest|largest|biggest|اعلي|اكبر|اقصي"),
+    ("sum", r"\bsum\b|\btotal\b|اجمالي|مجموع"),
+    ("count", r"\bcount\b|^n$|\bn ?rows\b|^rows$|number of|\bsize\b|عدد"),
+]
+# the words in the TEXT (original spelling: hamza, alif maqsura and ta marbuta variants accepted)
+_SN_WORD = [
+    ("median", r"\bmedian\b|\bmiddle value\b|(?:ال)?وسيط\b"),
+    ("mean", r"\bmean\b|\baverages?\b|\bavg\b|(?:ال)?متوسط(?![ةه])\b|(?:ال)?معدل\b"),
+    ("min", r"\bminimum\b|\bmin\b|\blowest\b|\bsmallest\b|(?:ال)?[اأ]قل\b|(?:ال)?[اأ]دن[ىي]\b"),
+    ("max", r"\bmaximum\b|\bmax\b|\bhighest\b|\blargest\b|\bbiggest\b|(?:ال)?[اأ]عل[ىي]\b|(?:ال)?[اأ]كبر\b|(?:ال)?[اأ]قص[ىي]\b"),
+    ("sum", r"\btotal\b|\bsum\b|(?:ال)?[اإ]جمال[يى]\b|(?:ال)?مجموع\b"),
+    ("count", r"\bcount\b|\bnumber of\b|(?:ال)?عدد\b"),
+]
+_SN_RX = [(k, re.compile(p, re.I)) for k, p in _SN_WORD]
+_SN_NAME = {"English": {"median": "median", "mean": "average", "min": "minimum", "max": "maximum", "sum": "total",
+                          "count": "count"},
+              "Arabic": {"median": "وسيط", "mean": "متوسط", "min": "أدنى", "max": "أعلى", "sum": "إجمالي", "count": "عدد"}}
+_SN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٬٫", "0123456789,.")
+
+
+def _stat_of_key(key) -> str:
+    from column_words import norm
+    k = norm(key)
+    for kind, p in _SN_KEY:
+        if re.search(p, k):
+            return kind
+    return None
+
+
+def _stat_leaves(struct, keys=()) -> list:
+    """[(value, kind or None, key)] for every number in the result; the kind comes from the nearest key that names one"""
+    out = []
+    if isinstance(struct, dict) and isinstance(struct.get("_table"), list) and isinstance(struct.get("rows"), list):
+        cols = [str(c) for c in struct["_table"]]  # a table in the result: each value under its column's name
+        for row in struct["rows"]:
+            if isinstance(row, (list, tuple)):
+                for c, v in zip(cols, row):
+                    out += _stat_leaves(v, keys + (c,))
+    elif isinstance(struct, dict):
+        for k, v in struct.items():
+            out += _stat_leaves(v, keys + (str(k),))
+    elif isinstance(struct, (list, tuple)):
+        for v in struct:
+            out += _stat_leaves(v, keys)
+    elif isinstance(struct, (int, float)) and not isinstance(struct, bool) and math.isfinite(struct):
+        kind = next((s for s in (_stat_of_key(k) for k in reversed(keys)) if s), None) if keys else None
+        out.append((float(struct), kind, keys[-1] if keys else ""))
+    return out
+
+
+def _same_number(written: float, value: float, decimals: int) -> bool:
+    return abs(written - value) <= max(0.5 * 10 ** -decimals + 1e-9, 0.005 * abs(value)) if value else written == 0
+
+
+def stat_name_errors(answer: dict) -> list:
+    """[{"start", "end", "word", "said", "is", "key", "number"}]: a number named as one statistic in the explanation that
+    the result holds under another statistic's label"""
+    struct = answer.get("struct")
+    if struct is None:
+        struct = _as_struct(answer.get("result"))
+    text = answer.get("explanation") or ""
+    if struct is None or not text.strip():
+        return []
+    leaves = _stat_leaves(struct)
+    if not any(k for _, k, _ in leaves):
+        return []
+    plain = text.translate(_SN_DIGITS)
+    masked = re.sub(r"`[^`\n]*`", lambda m: " " * len(m.group(0)), plain)  # column names never count as names
+    out = []
+    for m in re.finditer(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?(?![\d%])", masked):
+        tok = m.group(0)
+        try:
+            x = float(tok.replace(",", ""))
+        except ValueError:
+            continue
+        if abs(x) < 1 and x != 0 and "." not in tok:
+            continue
+        dec = len(tok.split(".")[1]) if "." in tok else 0
+        if re.match(r"\s*(?:million|billion|thousand|[kKmMbB]\b|مليون|مليار|ألف|الف)", masked[m.end():m.end() + 12]):
+            continue  # "1.2 million": a rounded figure, not compared
+        kinds = {k for v, k, _ in leaves if _same_number(x, v, dec)}
+        if not kinds or None in kinds:
+            continue  # not in the result, or also under a label that names no statistic: nothing to judge
+        left = masked[:m.start()]
+        cut = max(left.rfind(c) for c in ".;:!?؛\n،,")
+        clause = left[cut + 1:]
+        clause = clause[max(0, len(clause) - 45):]
+        after = re.match(r"\s*\(([^)]{1,30})\)", masked[m.end():])
+        found = None
+        for kind, rx in _SN_RX:  # the word nearest to the number
+            for w in rx.finditer(clause):
+                if found is None or w.start() > found[1]:
+                    found = (kind, w.start(), w)
+        if after:
+            for kind, rx in _SN_RX:
+                w = rx.search(after.group(1))
+                if w:
+                    found = (kind, None, w)
+                    break
+        if not found:
+            continue
+        said, _, w = found
+        if said in kinds or (said == "sum" and "count" in kinds) or (said == "count" and "sum" in kinds):
+            continue  # "a total of 59,099 rows" is a count
+        if found[1] is None:
+            start = m.end() + after.start(1) + w.start()
+        else:
+            start = len(left) - len(clause) + w.start()
+        key = next(k for v, k2, k in leaves if k2 in kinds and _same_number(x, v, dec))
+        out.append({"start": start, "end": start + len(w.group(0)), "word": text[start:start + len(w.group(0))],
+                    "said": said, "is": sorted(kinds)[0], "key": key, "number": tok})
+    return out
+
+
+def check_stat_names(answer: dict) -> list:
+    """wording problem lines for stat_name_errors (the explanation is sent back once)"""
+    out = []
+    for e in stat_name_errors(answer):
+        out.append(f"stat_name: {e['number']} is the {e['is']} in the result (`{e['key']}`), but the explanation calls "
+                   f"it \"{e['word']}\" ({e['said']}); name it as the result does ({_SN_NAME['English'][e['is']]} / "
+                   f"{_SN_NAME['Arabic'][e['is']]})")
+    return out
+
+
+def fix_stat_names(answer: dict) -> str:
+    """the explanation with each wrong statistic word replaced by the result's name, same language and article
+    (no model call: used when the rewrite still has the wrong name)"""
+    text = answer.get("explanation") or ""
+    for e in sorted(stat_name_errors(answer), key=lambda e: -e["start"]):
+        word = e["word"]
+        arabic = bool(re.search(r"[\u0600-\u06FF]", word))
+        new = _SN_NAME["Arabic" if arabic else "English"][e["is"]]
+        if arabic and word.startswith("ال"):
+            new = "ال" + new
+        elif not arabic:
+            if word.lower() in ("averages",):
+                new += "s"
+            if word[:1].isupper():
+                new = new[:1].upper() + new[1:]
+        text = text[:e["start"]] + new + text[e["end"]:]
+    return text

@@ -2187,6 +2187,34 @@ def test_an_unclear_price_total_lowers_confidence_and_is_said():
     assert "amount of the whole row" in seen[0] and "per one item or for the whole row" in seen[0]
 
 
+def test_a_statistic_is_called_by_its_own_name():
+    """sa01 re-run: 'median': 453750 was written as "متوسط القيمة 453,750". Each named statistic is compared with its
+    label in the result, in Arabic and English; the same value under two labels passes with either name"""
+    from answer_checks import check_stat_names, fix_stat_names
+    r = {"total": 7062.0, "check": {"rows": 591, "min": 50.0, "median": 4537.5, "mean": 11950.25, "max": 67744.0}}
+    ar = {"struct": r, "explanation": "**الإجابة:** 7,062\n\nأقل قيمة 50، ومتوسط القيمة 4,537.5، وأعلى قيمة 67,744."}
+    assert check_stat_names(ar) and "median" in check_stat_names(ar)[0]
+    fixed = fix_stat_names(ar)
+    assert "ووسيط القيمة 4,537.5" in fixed and not check_stat_names({**ar, "explanation": fixed}), fixed
+    en = {"struct": r, "explanation": "The average is 4,538 and the median 11,950.25; the highest is 67,744."}
+    assert len(check_stat_names(en)) == 2
+    assert "The median is 4,538 and the average 11,950.25" in fix_stat_names(en)
+    assert check_stat_names({"struct": r, "explanation": "المتوسط 11,950.25 والوسيط 4,537.5، والإجمالي 7,062 من 591 صف."}) == []
+    assert check_stat_names({"struct": r, "explanation": "a total of 591 rows; the middle value (median) is 4,537.5"}) == []
+    assert check_stat_names({"struct": {"mean": 8.0, "median": 8.0}, "explanation": "The average is 8."}) == []
+    assert check_stat_names({"struct": {"median": 8.0}, "explanation": "`avg_score` is 8 for most."}) == []  # column name
+    assert check_stat_names({"struct": {"median": 8.0}, "explanation": "الشريحة المتوسطة 8 تقريبًا."}) == []  # adjective
+    assert check_stat_names({"struct": {"median": 8.0, "city": {"Cairo": 8}}, "explanation": "The average is 8."}) == []
+    assert check_stat_names({"struct": {"median": 1_200_000.0}, "explanation": "The average is 1.2 million."}) == []
+    grp = {"struct": {"North": {"median": 5, "mean": 7}, "South": {"median": 4, "mean": 6.2}},
+           "explanation": "North: median 5, average 7. South averages 4."}
+    assert len(check_stat_names(grp)) == 1
+    assert check_stat_names({"struct": r, "explanation": "متوسط ٤٬٥٣٧٫٥"})  # Arabic digits
+    table = {"t": {"_table": ["city", "n", "median_pay", "mean"], "rows": [["North", 10, 8000.0, 7000.0]]}}
+    assert check_stat_names({"struct": table, "explanation": "North: an average of 8,000 over 10 rows."})
+    assert check_stat_names({"struct": table, "explanation": "North: a median of 8,000 over 10 rows."}) == []
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

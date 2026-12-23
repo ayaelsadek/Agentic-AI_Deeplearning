@@ -38,7 +38,7 @@ load_dotenv()
 
 # the agent, answer_checks.py and helpers.py change together: an old copy of one of them silently turns
 # checks off (demo run 2 on 2026-11-16: the bar chart and wording checks never fired). Say so loudly.
-CHECKS_VERSION = "2026-12-23.1"
+CHECKS_VERSION = "2026-12-23.2"
 SHORT_WAIT = 10        # a Groq per-minute limit with a longer wait: skip the model, the next one answers now
 MAX_SHORT_WAIT = 120   # every model busy for at most this long: wait for the first one instead of stopping
 MAX_WAIT_ROUNDS = 2
@@ -3046,7 +3046,7 @@ other values are, plural, e.g. cities>"}}]}}
         is rewritten ONCE with the problems listed; the version with fewer problems is kept.
         Returns (explanation, problems still left)."""
         from answer_checks import (_as_struct, allowed_names, check_leaked_keys, check_multiplication_said, check_names,
-                                   find_comparisons,
+                                   check_stat_names, find_comparisons, fix_stat_names,
                                    left_out_lines, method_summary, money_unit, render_result, wording_checks)
         cols = list(self.df.columns) if self.df is not None else []
         rows = len(self.df) if self.df is not None else None
@@ -3065,6 +3065,7 @@ other values are, plural, e.g. cities>"}}]}}
         def problems_of(text):
             ans = {**draft, "explanation": text}
             return (wording_checks(ans, rows) + check_leaked_keys(ans, cols) + check_multiplication_said(ans, cols)
+                    + check_stat_names(ans)
                     + (check_names(ans, allowed) if names else []))  # no data loaded: no list to check against
 
         language = self.answer_language(question)
@@ -3148,6 +3149,9 @@ other values are, plural, e.g. cities>"}}]}}
             text2 = self.generate(fix, question)
         problems2 = problems_of(text2)
         best, left = (text2, problems2) if len(problems2) <= len(problems) else (text, problems)
+        if any(p.startswith("stat_name:") for p in left):  # still a median called an average: fix the word itself
+            best = fix_stat_names({**draft, "explanation": best})
+            left = problems_of(best)
         return finish(best), left
 
     def chat(self, user_input: str) -> str:

@@ -51,7 +51,7 @@ __all__ = ["count_by", "looks_like_list", "is_missing", "parse_check", "has_item
            "compare_two", "pareto", "top_correlations", "over_time", "growth", "cohort_retention", "bar_chart",
            "line_chart", "scatter_chart", "hist_chart", "forecast"]
 
-VERSION = "2026-12-23.1"
+VERSION = "2026-12-23.2"
 _SMALL = {"cutoff": None}  # this data's small-group cutoff, set by the sandbox before the model's code runs
 
 
