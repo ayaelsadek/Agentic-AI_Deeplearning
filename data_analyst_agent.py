@@ -38,7 +38,7 @@ load_dotenv()
 
 # the agent, answer_checks.py and helpers.py change together: an old copy of one of them silently turns
 # checks off (demo run 2 on 2026-11-16: the bar chart and wording checks never fired). Say so loudly.
-CHECKS_VERSION = "2026-12-23.2"
+CHECKS_VERSION = "2026-12-23.3"
 SHORT_WAIT = 10        # a Groq per-minute limit with a longer wait: skip the model, the next one answers now
 MAX_SHORT_WAIT = 120   # every model busy for at most this long: wait for the first one instead of stopping
 MAX_WAIT_ROUNDS = 2
@@ -3046,7 +3046,7 @@ other values are, plural, e.g. cities>"}}]}}
         is rewritten ONCE with the problems listed; the version with fewer problems is kept.
         Returns (explanation, problems still left)."""
         from answer_checks import (_as_struct, allowed_names, check_leaked_keys, check_multiplication_said, check_names,
-                                   check_stat_names, find_comparisons, fix_stat_names,
+                                   check_leftout_said, check_stat_names, find_comparisons, fix_stat_names,
                                    left_out_lines, method_summary, money_unit, render_result, wording_checks)
         cols = list(self.df.columns) if self.df is not None else []
         rows = len(self.df) if self.df is not None else None
@@ -3065,7 +3065,7 @@ other values are, plural, e.g. cities>"}}]}}
         def problems_of(text):
             ans = {**draft, "explanation": text}
             return (wording_checks(ans, rows) + check_leaked_keys(ans, cols) + check_multiplication_said(ans, cols)
-                    + check_stat_names(ans)
+                    + check_stat_names(ans) + check_leftout_said(ans, getattr(self, "last_leftout", None))
                     + (check_names(ans, allowed) if names else []))  # no data loaded: no list to check against
 
         language = self.answer_language(question)
@@ -3090,10 +3090,18 @@ other values are, plural, e.g. cities>"}}]}}
             from answer_checks import share_base_lines, partial_lines, forecast_lines
             facts += share_base_lines(struct, len(self.df) if self.df is not None else None)
             facts += partial_lines(struct) + forecast_lines(struct)
+        self.last_leftout = {}
         if not cannot:  # a total made by multiplying two columns is said, never hidden (sa01)
             from answer_checks import multiply_lines
             facts += multiply_lines(code, cols)
             info = getattr(self, "price_info", None) or {}
+            from answer_checks import group_leftout, leftout_lines, runner_up_lines  # rows in no group (test B)
+            plan = getattr(self, "table_plan", None) or {}
+            try:
+                self.last_leftout = group_leftout(code, self.df, plan.get("joins"), getattr(self, "tables", None) or {})
+                facts += leftout_lines(self.last_leftout) + runner_up_lines(question, code, self.df, struct)
+            except Exception:  # a fact the code cannot be read for is left out, never an error
+                self.last_leftout = {}
             if self.price_unclear(code) and not any("multiplies" in f for f in facts):
                 facts.append(f"'{info['price']}' was added up as the amount of the whole row, never multiplied by "
                              f"'{info['qty']}': nothing in the data shows it is the price of one. Say this reading in "

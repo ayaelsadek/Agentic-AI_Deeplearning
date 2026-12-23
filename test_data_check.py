@@ -2215,6 +2215,73 @@ def test_a_statistic_is_called_by_its_own_name():
     assert check_stat_names({"struct": table, "explanation": "North: a median of 8,000 over 10 rows."}) == []
 
 
+def _orders_with_lookup(arabic=False):
+    """made-up orders joined to a customer list where 2 customers are missing: their city is empty after the join"""
+    import multi_table as mt
+    rng = np.random.default_rng(11)
+    cust = pd.DataFrame({"cid": [f"C{i:03d}" for i in range(1, 21)],
+                         "city": ["North"] * 10 + ["South"] * 5 + ["East"] * 5})
+    orders = pd.DataFrame({"oid": range(1, 61), "cid": [f"C{i:03d}" for i in rng.integers(1, 21, 58)] + ["C099", "C099"],
+                           "amount": list(rng.integers(100, 400, 58)) + [300, 340]})
+    if arabic:
+        cust.columns, orders.columns = ["رقم العميل", "المدينة"], ["رقم الطلب", "رقم العميل", "المبلغ"]
+    plan = mt.combine({"orders": orders, "customers": cust})
+    return plan
+
+
+def test_rows_in_no_group_are_said_with_their_value():
+    """test B: a groupby drops rows with no group silently (a customer missing from the lookup). The explanation gets
+    the rows used, left out, why and their value, and 'all rows' is sent back; Arabic and English"""
+    from answer_checks import group_leftout, leftout_lines, check_leftout_said
+    for arabic in (False, True):
+        plan = _orders_with_lookup(arabic)
+        df, (oid, cid, amt) = plan["df"], plan["df"].columns[:3]
+        city = [c for c in df.columns if c not in (oid, cid, amt)][0]
+        for code in (f'd = df.copy()\nd = d[d["{city}"].notna()]\nt = d.groupby("{city}")["{amt}"].sum()\nresult = t.to_dict()',
+                     f't = df.groupby("{city}").agg(total=("{amt}", "sum"))\nresult = t["total"].to_dict()',
+                     f't = count_by(df, "{city}")\nresult = t'):
+            info = group_leftout(code, df, plan["joins"], plan["tables"])
+            assert info["left_out"] == 2 and info["rows"] == 60 and not info["filtered"], (code, info)
+            line = leftout_lines(info)[0]
+            assert "58 of 60" in line and "is not in 'customers'" in line, line
+            if "count_by" not in code:
+                assert "640" in line, line
+        bad = {"explanation": "North leads. All 60 rows were considered." if not arabic else "الشمال في المقدمة. تم استخدام جميع الصفوف."}
+        probs = check_leftout_said(bad, info)
+        assert any(p.startswith("all_rows_but_left_out") for p in probs) and any(p.startswith("left_out_unsaid") for p in probs)
+        good = {"explanation": "North leads; this uses 58 of the 60 orders (2 have no city)." if not arabic else
+                "الشمال في المقدمة، من ٥٨ من ٦٠ طلبًا (طلبان بلا مدينة)."}
+        assert check_leftout_said(good, info) == []
+    full = pd.DataFrame({"city": ["A", "B"] * 5, "amount": range(10)})
+    assert group_leftout('result = df.groupby("city")["amount"].sum()', full) == {}
+    half = full.assign(amount=["1", "x"] * 5)  # an amount that cannot be read is left out of a sum too
+    assert group_leftout('result = df.groupby("city")["amount"].sum()', half)["no_value"] == 5
+    asked = full.assign(city=["A", None] * 5)  # a filter the question asked for: the count is said for the whole data
+    info = group_leftout('d = df[df["amount"] > 2]\nresult = d.groupby("city")["amount"].mean()', asked)
+    assert info["filtered"] and leftout_lines(info)[0].startswith("In the whole data")
+    assert check_leftout_said({"explanation": "All orders above 2 were used: 7 of 10"}, info) == []
+
+
+def test_a_highest_answer_names_the_runner_up():
+    """'which is highest' also names the runner-up and the gap; a tie is a tie; one group says so; nothing is said
+    when our grouping does not give the result's winner (the code did something else)"""
+    from answer_checks import runner_up_lines
+    plan = _orders_with_lookup()
+    df = plan["df"]
+    code = 't = df.groupby("city")["amount"].sum().sort_values(ascending=False)\nresult = {"top": t.index[0], "total": float(t.iloc[0])}'
+    g = df.groupby("city")["amount"].sum().sort_values(ascending=False)
+    line = runner_up_lines("Which city has the highest total amount?", code, df, {"top": g.index[0], "total": float(g.iloc[0])})
+    assert line and f"Runner-up: {g.index[1]}" in line[0] and "rows, against" in line[0], line
+    ar = runner_up_lines("ما المدينة الأقل في المبيعات؟", code, df, {"top": g.index[-1], "total": float(g.iloc[-1])})
+    assert ar and f"Runner-up: {g.index[-2]}" in ar[0], ar
+    assert runner_up_lines("Which city has the highest total amount?", code, df, {"total": 1.0}) == []
+    assert runner_up_lines("Total amount per city?", code, df, {"total": float(g.iloc[0])}) == []
+    tie = pd.DataFrame({"city": ["A", "B", "C"], "amount": [5, 5, 1]})
+    assert "tie" in runner_up_lines("highest city", 'result = df.groupby("city")["amount"].sum().max()', tie, 5)[0]
+    one = pd.DataFrame({"city": ["A", "A"], "amount": [5, 5]})
+    assert "Only one" in runner_up_lines("highest city", 'result = df.groupby("city")["amount"].sum().max()', one, 10)[0]
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

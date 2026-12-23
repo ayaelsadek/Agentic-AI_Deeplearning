@@ -17,7 +17,7 @@ import re
 
 import pandas as pd
 
-VERSION = "2026-12-23.2"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
+VERSION = "2026-12-23.3"  # must match data_analyst_agent.CHECKS_VERSION and helpers.VERSION
 
 CHART_LINE = re.compile(r"^تم حفظ الرسم في .*$", re.MULTILINE)  # the app's own "chart saved" line
 
@@ -2468,3 +2468,184 @@ def fix_stat_names(answer: dict) -> str:
                 new = new[:1].upper() + new[1:]
         text = text[:e["start"]] + new + text[e["end"]:]
     return text
+
+
+# ================== rows that fall out of the groups, and the runner-up (multi-table test B, 2026-12-23) ==================
+# "Which city has the highest total amount?" -> "Mansoura, 11,560 ... All 100 rows were considered": 2 orders had no
+# City (their customer was not in the customers file) and were in no group. pandas groupby drops a missing group
+# silently, so this is read from the DATA, not from what the code printed: the group column and the value column
+# of the code's grouping, the rows whose group is missing (blank, placeholder or no match in a join) or whose value
+# cannot be read, and their total value. A ranking answer also names the runner-up, when our own grouping gives the
+# same winner as the result (else nothing is said: the code may have filtered or converted differently).
+_AGG_WORDS = r"sum|mean|median|count|size|nunique|max|min"
+_TOP_Q = re.compile(r"\b(highest|largest|biggest|most|top|best|leading|lowest|smallest|least|fewest|worst|max(?:imum)?|"
+                    r"min(?:imum)?)\b|أعلى|اعلى|أكبر|اكبر|أكثر|اكثر|الأفضل|أقل|اقل|أدنى|ادنى|أصغر|اصغر|الأسوأ", re.I)
+_LOW_Q = re.compile(r"\b(lowest|smallest|least|fewest|worst|min(?:imum)?)\b|أقل|اقل|أدنى|ادنى|أصغر|اصغر|الأسوأ", re.I)
+
+
+def group_plan(code: str, df: pd.DataFrame) -> dict:
+    """{"by", "value" (or None), "agg"} of the code's grouping by ONE data column; {} when there is none"""
+    if not code or df is None:
+        return {}
+    cols = [str(c) for c in df.columns]
+    q = r"['\"]([^'\"]+)['\"]"
+    for line in code.splitlines():
+        line = line.split("#")[0]
+        m = re.search(r"\.groupby\(\s*(?:by\s*=\s*)?\[?\s*" + q + r"\s*\]?\s*[,)]", line)
+        if m and m.group(1) in cols and not re.search(r"\.groupby\(\s*\[\s*['\"][^'\"]+['\"]\s*,", line):
+            by = m.group(1)
+            v = re.search(r"\.groupby\([^)]*\)\s*\[\s*\[?\s*" + q, line)
+            agg = re.search(r"\.(" + _AGG_WORDS + r")\(|\.agg\(\s*['\"](" + _AGG_WORDS + r")['\"]", line[m.end():])
+            value = v.group(1) if v and v.group(1) in cols else None
+            if value is None:  # .agg(total=("Amount", "sum"))
+                a = re.search(r"\(\s*" + q + r"\s*,\s*['\"](" + _AGG_WORDS + r")['\"]\s*\)", line)
+                if a and a.group(1) in cols:
+                    value, agg = a.group(1), a
+            if agg is None and value is None:
+                continue
+            how = next((g for g in (agg.groups() if agg else ()) if g and g in _AGG_WORDS.split("|")), "count")
+            return {"by": by, "value": value, "agg": "count" if value is None else how}
+        m = re.search(r"\b(count_by|group_stats|rate_by)\(\s*\w+\s*,\s*(?:by\s*=\s*)?" + q + r"(?:\s*,\s*" + q + r")?", line)
+        if m and m.group(2) in cols:
+            value = m.group(3) if m.group(1) != "count_by" and m.group(3) in cols else None
+            return {"by": m.group(2), "value": value,
+                    "agg": {"count_by": "count", "group_stats": "median", "rate_by": "mean"}[m.group(1)]}
+    return {}
+
+
+def _numbers_of(s: pd.Series) -> pd.Series:
+    if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+        return pd.to_numeric(s, errors="coerce")
+    try:
+        from helpers import to_number
+        return to_number(s)
+    except Exception:
+        return _money(s)
+
+
+def _missing_of(s: pd.Series) -> pd.Series:
+    try:
+        from helpers import is_missing
+        return is_missing(s)
+    except ImportError:
+        return s.isna() | s.astype(str).str.strip().eq("")
+
+
+def group_leftout(code: str, df: pd.DataFrame, joins: list = None, tables: dict = None) -> dict:
+    """rows the code's grouping cannot place: {"by", "value", "rows", "left_out", "no_group", "no_value",
+    "value_left_out", "why", "filtered"}; {} when every row is in a group"""
+    plan = group_plan(code, df)
+    if not plan:
+        return {}
+    by, value = plan["by"], plan["value"]
+    no_group = _missing_of(df[by])
+    no_value = pd.Series(False, index=df.index)
+    vals = None
+    if value is not None and plan["agg"] not in ("count", "size", "nunique"):
+        vals = _numbers_of(df[value])
+        no_value = vals.isna() & ~no_group
+    out_rows = no_group | no_value
+    if not out_rows.any():
+        return {}
+    # a filter that only drops empty rows (notna, dropna, != "") is the leaving-out itself, not a question's filter
+    kept = "\n".join(l for l in code.splitlines()
+                     if not re.search(r"notna\(|notnull\(|dropna\(|is_missing\(|isna\(|isnull\(|!=\s*['\"]{2}|"
+                                      r"str\.len\(\)|str\.strip\(\)\s*!=", l))
+    info = {"by": by, "value": value, "rows": int(len(df)), "left_out": int(out_rows.sum()),
+            "no_group": int(no_group.sum()), "no_value": int(no_value.sum()), "value_left_out": None, "why": "",
+            "filtered": bool(text_filters(kept)) or bool(re.search(r"\.query\(|\.loc\[|\w\[\s*\(?\s*\w+\[['\"]", kept))}
+    if value is not None and no_group.any():
+        v = vals if vals is not None else _numbers_of(df[value])
+        if v[no_group].notna().any():
+            info["value_left_out"] = float(v[no_group].sum())
+    for j in joins or []:  # the group column came from a joined table: its missing rows had no match there
+        t = (tables or {}).get(j.get("table"))
+        if j.get("unmatched") and t is not None and by in [str(c) for c in t.columns]:
+            info["why"] = (f"their {j.get('left')} is not in '{j.get('table')}'")
+            break
+    return info
+
+
+def leftout_lines(info: dict) -> list:
+    """the fact the explanation must state"""
+    if not info:
+        return []
+    by, n, out = info["by"], info["rows"], info["left_out"]
+    parts = []
+    if info["no_group"]:
+        parts.append(f"{_fmt(info['no_group'], True)} have no `{by}`" + (f" ({info['why']})" if info["why"] else ""))
+    if info["no_value"]:
+        parts.append(f"{_fmt(info['no_value'], True)} have no readable `{info['value']}`")
+    worth = (f"; the rows with no `{by}` add up to {_fmt(info['value_left_out'], True)} of `{info['value']}`"
+             if info["value_left_out"] else "")
+    base = (f"In the whole data, {_fmt(out, True)} of {_fmt(n, True)} rows are in no group" if info["filtered"] else
+            f"These figures use {_fmt(n - out, True)} of {_fmt(n, True)} rows: {_fmt(out, True)} are left out")
+    return [f"{base} ({'; '.join(parts)}){worth}. Say the rows used, the rows left out and why, and their value if "
+            f"given; never write 'all rows' or 'all {_fmt(n, True)}'."]
+
+
+_ALL_ROWS = re.compile(r"\ball(?: of the| the)?\s+(?:[\d,]+\s+)?(?:rows|records|orders|lines|entries|transactions)\b|"
+                       r"\bevery (?:row|record|order|line)\b|\bthe (?:whole|entire|full) (?:data ?set|data|table|file)\b|"
+                       r"(?:جميع|كل)\s+(?:ال)?(?:[\d,٠-٩٬]+\s+)?(?:صفوف|الصفوف|صف|سجلات|السجلات|طلبات|الطلبات|بيانات|البيانات)|"
+                       r"(?:البيانات|الملف) (?:كاملة|كامل|بالكامل)", re.I)
+
+
+def check_leftout_said(answer: dict, info: dict) -> list:
+    """rows were left out of the groups but the explanation says 'all rows', or never gives the count"""
+    text = (answer.get("explanation") or "").translate(_SN_DIGITS)
+    if not info or not text.strip() or info["filtered"]:
+        return []  # under the question's own filter the counts of the whole data are not the answer's counts
+    out = []
+    n, left = info["rows"], info["left_out"]
+    m = _ALL_ROWS.search(text)
+    if m:
+        out.append(f"all_rows_but_left_out: the explanation says \"{m.group(0)}\", but {left:,} of {n:,} rows are in "
+                   f"no group; say {n - left:,} of {n:,} were used and why {left:,} were left out")
+    said = numbers_in(text)
+    if not ({float(left), float(n - left)} & said):
+        out.append(f"left_out_unsaid: {left:,} of {n:,} rows are in no group (no `{info['by']}`"
+                   + (f" or no `{info['value']}`" if info["no_value"] else "") + "); give the count used and left out")
+    return out
+
+
+def runner_up_lines(question: str, code: str, df: pd.DataFrame, struct) -> list:
+    """a 'highest / lowest' answer: the runner-up and the gap, from our own grouping, only when it gives the same
+    winner value as the result; a tie is named as a tie; one group says there is nothing to compare"""
+    if not question or not _TOP_Q.search(question) or df is None:
+        return []
+    plan = group_plan(code, df)
+    if not plan:
+        return []
+    by, value, agg = plan["by"], plan["value"], plan["agg"]
+    keys = df[by].where(~_missing_of(df[by]))
+    keys = keys.astype("string").str.strip() if not pd.api.types.is_numeric_dtype(keys) else keys
+    try:
+        if value is None or agg in ("count", "size"):
+            g = keys.groupby(keys).size()
+        elif agg == "nunique":
+            g = df[value].groupby(keys).nunique()
+        else:
+            g = _numbers_of(df[value]).groupby(keys).agg(agg)
+        n = keys.groupby(keys).size()
+    except Exception:
+        return []
+    g = g.dropna()
+    if g.empty:
+        return []
+    g = g.sort_values(ascending=bool(_LOW_Q.search(question)))
+    leaves = {round(v, 2) for v, _, _ in _stat_leaves(struct)} if struct is not None else set()
+    if round(float(g.iloc[0]), 2) not in leaves:
+        return []  # our grouping does not give the result's winner: the code did something else, say nothing
+    if len(g) == 1:
+        return [f"Only one `{by}` group has data ({g.index[0]}), so there is nothing to rank it against: say so."]
+    first, second = g.index[0], g.index[1]
+    v1, v2 = float(g.iloc[0]), float(g.iloc[1])
+    word = "sum" if agg == "sum" else ("count" if agg in ("count", "size") else agg)
+    if v1 == v2:
+        tied = [str(k) for k, v in g.items() if v == v1]
+        return [f"{', '.join(tied[:5])} tie at {_fmt(v1, True)}: none of them is first alone; say it is a tie."]
+    rows = (f" from {_fmt(int(n[first]), True)} rows, against {_fmt(int(n[second]), True)}"
+            if agg in ("sum", "mean", "median") else "")
+    gap = (f", {v1 / v2:.1f} times as much" if v2 > 0 and v1 / v2 >= 1.5 else "")
+    return [f"Runner-up: {second} with {_fmt(v2, True)} ({word} of `{value or by}`), after {first} with "
+            f"{_fmt(v1, True)}{rows}{gap}. Name the runner-up and the gap in one sentence."]
